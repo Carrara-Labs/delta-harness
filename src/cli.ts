@@ -502,13 +502,14 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
       price_per_mtok: price,
     };
     out.threshold = policy.threshold ?? "none (shadow counts nothing)";
-    // A named field that no judged row carries is the silent failure mode of a policy written
-    // against the wrong tier: the judge would decide on less than the operator believes.
-    const unmatched = policy.row_fields.filter((f) =>
+    // A policy written for several tiers names fields that a given tier lacks: informational.
+    // No field matching at all is the failure mode (the judge would decide on nothing).
+    const absent = policy.row_fields.filter((f) =>
       judged.every((r) => getPath(r, f) === undefined),
     );
-    if (unmatched.length)
-      out.warning = `row_fields matching no row on this result (the judge would not see them): ${unmatched.join(", ")}`;
+    if (absent.length === policy.row_fields.length)
+      out.warning = "no row_field matches any row on this result: every row would abstain as empty";
+    else if (absent.length) out.fields_absent = absent;
     out.first_request = buildRequest(policy, ask, judged.slice(0, policy.batch));
     print(out);
     return 0;

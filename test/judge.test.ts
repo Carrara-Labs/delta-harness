@@ -170,6 +170,23 @@ describe("state assembly", () => {
     expect(() => parseJudgeFile(withRows({ columns: "a.constructor" }))).toThrow("columns must be");
   });
 
+  test("resolveRows: a bulk match list per row is unwrapped at both tiers; zero or several matches become an empty row", () => {
+    const p = { rows: ["data"], columns: undefined };
+    // slim bulk: one object per match list; an empty list and a two-match list abstain in place
+    expect(resolveRows({ data: [[{ a: 1 }], [], [{ a: 2 }, { a: 3 }], [{ a: 4 }]] }, p)).toEqual([
+      { a: 1 },
+      {},
+      {},
+      { a: 4 },
+    ]);
+    // compact bulk: one tuple per match list, zipped by the header; a tuple is never a match list
+    expect(
+      resolveRows({ data: [[["x", "T"]], [], ["y", "U"]], data_columns: ["id", "title"] }, p),
+    ).toEqual([{ id: "x", title: "T" }, {}, { id: "y", title: "U" }]);
+    // a page of plain tuples is untouched
+    expect(resolveRows({ data: [[1, 2]], data_columns: ["a", "b"] }, p)).toEqual([{ a: 1, b: 2 }]);
+  });
+
   test("getPath walks own properties and indices only", () => {
     const o = { output: { data: [{ a: 1 }, { a: 2 }] } };
     expect(getPath(o, "output.data[1].a")).toBe(2);
@@ -519,6 +536,38 @@ describe("JudgeLane.judge (shadow)", () => {
     expect(d.cost_usd).toBeCloseTo((300 * 0.042) / 1e6, 12);
     expect(events).toHaveLength(3);
     expect(calls[0]?.state.ask).toBe("find PMs");
+  });
+
+  test("a row on which no field resolves is never sent: it abstains as empty, indices hold, an all-empty page is skipped", async () => {
+    const { client, calls } = fakeClient((r) => (String(r.headline).includes("PM") ? 0.9 : 0.1));
+    const policy = policy1();
+    const lane = new JudgeLane({ policies: [policy], client, pricePerMtok: 0.042, model: "m" });
+    const rows = [{ headline: "PM" }, {}, { other: 1 }, { headline: "Eng" }, { headline: "PM" }];
+    const d = await lane.judge(
+      policy,
+      { result: result(rows), runInput: "QUESTION: q", callId: "c1" },
+      () => {},
+    );
+    expect(d.rows_in).toBe(5);
+    expect(d.rows_empty).toBe(2);
+    expect(d.rows_abstained).toBe(2);
+    expect(d.rows_judged).toBe(3);
+    expect(d.skipped).toBeUndefined();
+    expect(d.scores).toEqual([
+      [0, 0.9],
+      [3, 0.1],
+      [4, 0.9],
+    ]);
+    expect(calls.flatMap((c) => c.state.rows)).toHaveLength(3);
+    const e = await lane.judge(
+      policy,
+      { result: result([{}, { x: 1 }]), runInput: "QUESTION: q", callId: "c2" },
+      () => {},
+    );
+    expect(e.skipped).toBe("empty");
+    expect(e.rows_empty).toBe(2);
+    expect(e.calls).toBe(0);
+    expect(calls.flatMap((c) => c.state.rows)).toHaveLength(3);
   });
 
   test("a failed batch abstains for its rows only; no ask / bad shape / non-JSON skip cleanly", async () => {

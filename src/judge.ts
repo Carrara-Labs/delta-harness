@@ -250,6 +250,19 @@ const isPath = (s: unknown): s is string =>
 const isIdent = (s: string) =>
   /^[A-Za-z_]\w{0,63}$/.test(s) && !/^(__proto__|constructor|prototype)$/.test(s);
 
+const isEmptyObj = (v: unknown) => isObj(v) && Object.keys(v).length === 0;
+/** A bulk endpoint answers one MATCH LIST per requested id (Fiber `kitchen-sink/bulk/profile`:
+ * `data[i] = [matches for input i]`, objects at the slim tiers, tuples at the columnar ones), and
+ * the gateway carries that wrapper through every tier. One match is the row; zero or several
+ * matches is nobody to judge, kept as an empty row so indices hold and it abstains unsent. A
+ * tuple (scalars) is never a match list. */
+const unwrapMatches = (r: unknown): unknown => {
+  if (!Array.isArray(r)) return r;
+  if (r.length === 0) return {};
+  if (r.every(isObj) || r.every(Array.isArray)) return r.length === 1 ? r[0] : {};
+  return r;
+};
+
 function parsePolicy(name: string, v: unknown): JudgePolicy {
   const at = (msg: string) => new Error(`judge.json: policies.${name}: ${msg}`);
   if (!isObj(v)) throw at("must be an object");
@@ -573,19 +586,21 @@ export function resolveRows(
   policy: Pick<JudgePolicy, "rows" | "columns">,
 ): Record<string, unknown>[] | undefined {
   for (const path of policy.rows) {
-    const arr = getPath(parsed, path);
-    if (!Array.isArray(arr) || !arr.length) continue;
+    const found = getPath(parsed, path);
+    if (!Array.isArray(found) || !found.length) continue;
+    const arr = found.map(unwrapMatches);
     if (arr.every(isObj)) return arr as Record<string, unknown>[];
-    if (!arr.every(Array.isArray)) return undefined;
+    if (!arr.every((r) => Array.isArray(r) || isEmptyObj(r))) return undefined;
     const cols = getPath(parsed, policy.columns ?? `${path}_columns`);
     if (!Array.isArray(cols) || !cols.length || !cols.every((c) => typeof c === "string"))
       return undefined;
     const names = cols as string[];
-    return (arr as unknown[][]).map((r) => {
+    return arr.map((r) => {
       const o: Record<string, unknown> = {};
-      names.forEach((n, i) => {
-        if (i < r.length && isIdent(n)) o[n] = r[i];
-      });
+      if (Array.isArray(r))
+        names.forEach((n, i) => {
+          if (i < r.length && isIdent(n)) o[n] = r[i];
+        });
       return o;
     });
   }
@@ -807,13 +822,17 @@ export type Decision = {
   rows_in: number;
   rows_judged: number;
   rows_abstained: number;
+  /** Rows on which no `row_field` resolved: they would reach the judge as `{}` and come back
+   * with a score about nothing (seen live: a columnar tier wrapping each row one level deeper
+   * than its `_columns` header said). Never sent; counted inside rows_abstained. */
+  rows_empty: number;
   /** Rows past `max_rows`, never sent. rows_in = judged + abstained + capped. */
   rows_capped: number;
   /** Rows that a `filter` mode would have moved out (below EVERY threshold). */
   rows_would_filter: number;
   /** Why rows were left alone: not JSON / path not an array of objects, no ask, cooldown, the cap,
    * the deadline (or the run's cancellation). */
-  skipped?: "shape" | "no_ask" | "cooldown" | "max_rows" | "deadline";
+  skipped?: "shape" | "no_ask" | "cooldown" | "max_rows" | "deadline" | "empty";
   /** Per-row scores for the first thresholded (else first) question: `[row index, noul]`. */
   scores: [number, number][];
   /** Every question's score per judged row, for the tool's combine step. Local only. */
@@ -933,6 +952,7 @@ export class JudgeLane {
       rows_in: 0,
       rows_judged: 0,
       rows_abstained: 0,
+      rows_empty: 0,
       rows_capped: 0,
       rows_would_filter: 0,
       scores: [],
@@ -964,12 +984,22 @@ export class JudgeLane {
       d.rows_capped = rows.length - policy.max_rows;
     }
     const judged = rows.slice(0, policy.max_rows);
+    // Unknown is never a score: a row none of whose fields resolve abstains here, unsent.
+    const live: number[] = [];
+    for (let i = 0; i < judged.length; i++) {
+      const r = judged[i] as Record<string, unknown>;
+      if (policy.row_fields.some((f) => getPath(r, f) !== undefined)) live.push(i);
+      else d.rows_empty++;
+    }
+    d.rows_abstained += d.rows_empty;
+    if (d.rows_empty && !live.length) d.skipped = d.skipped ?? "empty";
     const key = policy.threshold
       ? Object.keys(policy.threshold)[0]
       : Object.keys(policy.questions)[0];
     const deadline = this.now() + (input.deadlineMs ?? RESULT_DEADLINE_MS);
-    const starts: number[] = [];
-    for (let i = 0; i < judged.length; i += policy.batch) starts.push(i);
+    const batches: number[][] = [];
+    for (let i = 0; i < live.length; i += policy.batch)
+      batches.push(live.slice(i, i + policy.batch));
     let next = 0;
     const t0 = performance.now();
     // One cancellation for the whole result: the deadline and the run's own signal both trip it,
@@ -990,9 +1020,9 @@ export class JudgeLane {
       d.skipped = d.skipped ?? why;
     };
     const worker = async () => {
-      while (next < starts.length) {
-        const start = starts[next++] ?? 0;
-        const slice = judged.slice(start, start + policy.batch);
+      while (next < batches.length) {
+        const idx = batches[next++] ?? [];
+        const slice = idx.map((i) => judged[i] as Record<string, unknown>);
         // Checked before waiting for a slot AND after getting one: a slot that arrives past the
         // deadline, or once the lane cooled down, is not a licence to send.
         const before = halted();
@@ -1082,8 +1112,9 @@ export class JudgeLane {
             continue;
           }
           d.rows_judged++;
-          d.scores.push([start + j, round3(scores[key ?? ""] ?? 0)]);
-          d.row_scores.push([start + j, scores]);
+          const at = idx[j] ?? 0;
+          d.scores.push([at, round3(scores[key ?? ""] ?? 0)]);
+          d.row_scores.push([at, scores]);
           const th = policy.threshold;
           if (th && Object.keys(th).every((k) => (scores[k] ?? 1) < (th[k] ?? 0)))
             d.rows_would_filter++;
@@ -1094,7 +1125,7 @@ export class JudgeLane {
       // allSettled: a worker can no longer throw, but nothing may ever return before every
       // sibling has settled (a request that outlives the run would bill after finalization).
       const settled = await Promise.allSettled(
-        Array.from({ length: Math.min(CONCURRENCY, starts.length) }, worker),
+        Array.from({ length: Math.min(CONCURRENCY, batches.length) }, worker),
       );
       // A worker cannot throw by construction; if one ever does, the rows it never reached
       // are still accounted for rather than vanishing from the counts.

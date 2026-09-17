@@ -104,6 +104,7 @@ const SAFE_ATTRS = new Set([
   "rows_in",
   "rows_judged",
   "rows_abstained",
+  "rows_empty",
   "rows_would_filter",
   "rows_capped",
   "skipped",
