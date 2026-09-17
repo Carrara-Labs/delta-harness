@@ -127,3 +127,20 @@ turns and $ per step, the saved list against the first battery.
    `recipe_adapted` is split into "keys present" and "semantically different from the
    recipe". Refusal turns, kind and shape skips, fetch volume and backend drift are reported
    per step.
+
+## As built (2026-09-17, consults 37 to 39)
+
+`policy.require {when: {arg, matches[]}, unless?: {arg, lte}, arg, default}` where `arg`s are
+dot paths into the call's arguments (`endpoint`, `body.pageSize`). Mode `tag` only; the file
+needs an enabled tool section and a promoted default, and boot loads the default through the
+shelf, checks its pin and validates it for the policy's tool before the requirement is
+advertised. `withRequiredJudge` amends the tool definition at registration (builtins, and MCP
+servers through the registry's decorate hook on connect and reconnect, all-or-nothing); no
+root `required`. The run loop validates the judgment before the fetch (`parsePerCallJudgment`:
+promoted recipe or the run's own draft, keys replaced wholesale, a replaced question set drops
+the recipe's combine, fields filled from the allowlist when absent, revalidated against the
+rails), records `judge.require` with the effective definition before the fetch, refuses with
+the default named, and tags the result with the per-call policy (combine honoured, rows
+clamped to the tool rails, the tool deadline). The journal keeps the agent's intent; the tool
+receives the stripped call; a refused call is not judged. `recipe_adapted` means the
+judgment differs from the recipe. Research children never see the amendment.
