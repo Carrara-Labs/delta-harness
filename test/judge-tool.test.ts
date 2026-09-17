@@ -286,6 +286,83 @@ describe("round 3 edges", () => {
 });
 
 describe("judge.json tool rails", () => {
+  test("the one-liner: judge({source, ask}) uses the operator's default recipe and the tool's whole allowlist", async () => {
+    const def: RecipeDefinition = {
+      judge_fields: ["roles", "education"],
+      questions: QUESTIONS,
+      combine: { all: ["is_sdr", "degree_2023_plus"] },
+      threshold: 0.5,
+      return: "matches",
+    };
+    const h = recipeHash(def);
+    const store: RecipeStore = {
+      runId: "run-1",
+      load: (name) => {
+        if (name !== "fits") throw new Error(`no recipe named "${name}"`);
+        return {
+          name,
+          purpose: "p",
+          definition: def,
+          hash: h,
+          status: "promoted",
+          author_run: "bundle",
+        };
+      },
+      save: () => {
+        throw new Error("no");
+      },
+      list: () => [],
+    };
+    const withDefault = parseJudgeFile(
+      JSON.stringify({
+        ...FILE,
+        tool: { ...FILE.tool, recipes: { promoted: { fits: h }, default: "fits" } },
+      }),
+    ).tool!;
+    const { env: e, events } = env(lane(), { recipes: store, rails: withDefault });
+    const out = JSON.parse(await runJudgeTool({ source: { call_id: "call_7" }, ask: BASE.ask }, e));
+    expect(out.recipe).toEqual({
+      name: "fits",
+      hash: h,
+      status: "promoted",
+      adapted: false,
+      effective_hash: h,
+    });
+    expect(out.matched + out.rejected + out.unknown).toBe(4);
+    expect((events.decision.at(-1) as Record<string, unknown>).recipe_status).toBe("promoted");
+    // no judge_fields, no default questions: the allowlist fills the fields, the questions are the caller's
+    const { env: e2 } = env(lane(), { recipes: store });
+    const own = JSON.parse(
+      await runJudgeTool(
+        { source: { call_id: "call_7" }, ask: BASE.ask, questions: QUESTIONS },
+        e2,
+      ),
+    );
+    expect(own.matched + own.rejected + own.unknown).toBe(4);
+    // no questions and no default configured: named clearly
+    expect(await runJudgeTool({ source: { call_id: "call_7" }, ask: BASE.ask }, e2)).toContain(
+      "questions",
+    );
+    // inline rows with no judge_fields: the `*` list applies (headline, email allowed there)
+    const inl = JSON.parse(
+      await runJudgeTool(
+        {
+          source: { rows: ROWS },
+          ask: BASE.ask,
+          questions: { q: { instructions: "Does `row` fit?" } },
+        },
+        e2,
+      ),
+    );
+    expect(inl.matched + inl.rejected + inl.unknown).toBe(4);
+    // rails: default must be promoted
+    expect(() =>
+      parseJudgeFile(
+        JSON.stringify({ ...FILE, tool: { ...FILE.tool, recipes: { default: "fits" } } }),
+      ),
+    ).toThrow("must be a promoted recipe");
+  });
+
   test("recipes rails: defaults, strict keys, promoted hashes", () => {
     expect(rails().recipes).toEqual({ drafts: "own", promoted: {} });
     const withR = (recipes: unknown) =>

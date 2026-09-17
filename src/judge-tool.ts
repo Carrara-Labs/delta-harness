@@ -234,6 +234,9 @@ export async function runJudgeTool(
     | { name: string; hash: string; status: "promoted" | "draft"; adapted: boolean }
     | undefined;
   let effective = raw;
+  // The one-liner: no questions and no recipe named means the operator's default recipe.
+  if (raw.recipe === undefined && raw.questions === undefined && env.rails.recipes.default)
+    raw = { ...raw, recipe: env.rails.recipes.default };
   if (raw.recipe !== undefined) {
     if (typeof raw.recipe !== "string" || !RECIPE_NAME.test(raw.recipe))
       return "[tool error] judge: recipe must be a recipe name";
@@ -267,7 +270,20 @@ export async function runJudgeTool(
     if (!env.recipes) return "[tool error] judge: no recipe shelf in this context";
     save = { name: sv.name, purpose: sv.purpose, revise: sv.revise === true };
   }
+  // judge_fields default to the operator's whole allowlist for the source tool, so a call
+  // that names none reads everything it may read (each row still bounded at projection).
   const { save: _s, ...judgeRaw } = effective;
+  if (judgeRaw.judge_fields === undefined && isObj(judgeRaw.source)) {
+    const src = judgeRaw.source;
+    const tool =
+      typeof src.call_id === "string"
+        ? env.callResult(src.call_id)?.tool
+        : typeof judgeRaw.tool === "string"
+          ? judgeRaw.tool
+          : undefined;
+    const allowed = (tool && env.rails.fields[tool]) || env.rails.fields["*"];
+    if (allowed) judgeRaw.judge_fields = allowed;
+  }
   let args: JudgeToolArgs;
   try {
     args = parseJudgeToolArgs(judgeRaw, env.rails);
@@ -517,4 +533,4 @@ export async function runJudgeTool(
 }
 
 export const JUDGE_TOOL_DESCRIPTION =
-  "Screen many rows with a fast literal yes/no judge instead of reading them yourself: point at a tool call of this run (or inline rows), pick the fields it may read, write 1 to 8 one-property questions about `row` (or `row.<field>`, fields you listed), get back counts and the matches with a probability each. It cannot count or compare dates. Missing evidence is unknown, never a no. Numbers only: you write the take. Shelf: {list: true} shows saved recipes; `recipe: name` starts from one (your other arguments replace its fields for this ask); `save: {name, purpose}` keeps a run that worked as a draft for later.";
+  "Screen many rows with a fast literal yes/no judge instead of reading them yourself. Simplest call: {source: {call_id}, ask} on a fetch of this run: the operator's default questions and readable fields apply, and you get counts plus the matches with a probability each. Or write 1 to 8 one-property questions about `row` (or `row.<field>`) yourself. It cannot count or compare dates. Missing evidence is unknown, never a no. Numbers only: you write the take. Shelf: {list: true} shows saved recipes; `recipe: name` starts from one (your other arguments replace its fields for this ask); `save: {name, purpose}` keeps a run that worked as a draft.";

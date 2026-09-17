@@ -100,7 +100,13 @@ export type JudgeToolRails = {
   sources: { call_id: boolean; inline: boolean };
   /** The recipe shelf policy: who may load a draft, and which name→hash pairs the operator
    * promoted (a promoted file whose hash drifted fails closed). */
-  recipes: { drafts: "own" | "all" | "none"; promoted: Record<string, string> };
+  recipes: {
+    drafts: "own" | "all" | "none";
+    promoted: Record<string, string>;
+    /** A promoted recipe whose questions apply when a call gives none: with it, the first
+     * call is `judge({source, ask})`. */
+    default?: string;
+  };
 };
 
 export type JudgeFile = { version: 1; policies: JudgePolicy[]; tool?: JudgeToolRails };
@@ -227,7 +233,8 @@ function parseToolRails(v: unknown): JudgeToolRails {
   const rc = v.recipes === undefined ? {} : v.recipes;
   if (!isObj(rc)) throw at("recipes must be an object");
   for (const k of Object.keys(rc))
-    if (k !== "drafts" && k !== "promoted") throw at(`recipes: unknown key "${k}"`);
+    if (k !== "drafts" && k !== "promoted" && k !== "default")
+      throw at(`recipes: unknown key "${k}"`);
   const drafts = rc.drafts ?? "own";
   if (drafts !== "own" && drafts !== "all" && drafts !== "none")
     throw at("recipes.drafts must be own, all or none");
@@ -241,12 +248,20 @@ function parseToolRails(v: unknown): JudgeToolRails {
       promoted[name] = h;
     }
   }
+  let dflt: string | undefined;
+  if (rc.default !== undefined) {
+    if (typeof rc.default !== "string" || !/^[a-z0-9][a-z0-9-]{1,48}$/.test(rc.default))
+      throw at("recipes.default must be a recipe name");
+    if (promoted[rc.default] === undefined)
+      throw at(`recipes.default "${rc.default}" must be a promoted recipe`);
+    dflt = rc.default;
+  }
   return {
     enabled: v.enabled,
     fields,
     budget,
     sources: { call_id: flag("call_id"), inline: flag("inline") },
-    recipes: { drafts, promoted },
+    recipes: { drafts, promoted, ...(dflt ? { default: dflt } : {}) },
   };
 }
 
