@@ -143,7 +143,11 @@ export const TOOL_DEFAULTS: JudgeToolRails["budget"] = {
 export const JUDGE_DEFAULTS = { batch: 5, max_rows: 200 } as const;
 /** Caps on what one request carries: the state is what leaves the box. */
 export const ASK_CHARS = 2_000;
-export const ROW_CHARS = 6_000;
+/** Per-row state cap. 12,000 so a rich profile row (a bulk page: experiences, education,
+ * skills, each already bounded to 20 items) fits WHOLE; a row whose tail is dropped is
+ * undecidable for an unnamed question, and that was every bulk row at 6,000. Five rows a
+ * request keeps a request under 15k tokens. */
+export const ROW_CHARS = 12_000;
 const LEAF_CHARS = 1_000;
 const ITEM_CHARS = 300;
 const ARRAY_ITEMS = 20;
@@ -683,20 +687,22 @@ const presentIn = (proj: Record<string, unknown>, f: string) => {
   const v = proj[key];
   return !(v === null || v === "" || (Array.isArray(v) && v.length === 0));
 };
-/** Evidence was LOST in projection: the field is there but CLIPPED, so its visible part may hide
- * the very thing asked about. A field dropped whole by the row cap is absent to the judge exactly
- * like a field this tier never carries (a named question still needs it; an unnamed one reads
- * what is there): a rich bulk row must not become unknown because its tail did not fit. */
+/** Evidence was LOST in projection: clipped, or the field and everything after it dropped by
+ * the row cap. Different from a field this tier never carries. Losing more evidence must never
+ * turn an unknown into a rejection (codex): a row whose tail did not fit stays undecided for an
+ * unnamed question, and the cure is a row cap that fits the rows, or questions that name the
+ * fields they need. */
 const lostIn = (proj: Record<string, unknown>, f: string) =>
-  ((proj[CLIPPED_KEY] as string[] | undefined) ?? []).includes(f);
+  ((proj[CLIPPED_KEY] as string[] | undefined) ?? []).includes(f) ||
+  (proj[TRUNCATED_KEY] === true && !Object.hasOwn(proj, safeKey(f)));
 
 export type Verdict = { verdict: "match" | "reject" | "unknown"; missing: string[] };
 
 /** THE verdict rule, shared by the standalone tool, tag mode and the required-fetch path. A
  * question that names fields needs every one of them whole. A question that names none reads
  * the whole row: it is undecided when the row carries no judged field at all, or when ANY
- * judged field was CLIPPED in projection, because the cut part may hold exactly the evidence
- * asked about; a field this tier never carries, or one the row cap dropped whole, is not lost.
+ * judged field was LOST in projection (clipped, or dropped by the row cap), because the lost
+ * part may hold exactly the evidence asked about; a field this tier never carries is not lost.
  * `all` matches when every gated question is yes and none is undecided, rejects on any decided
  * no; `any` matches on one yes, rejects only when every gated question is a decided no.
  * Undecided = unknown, never a no. */

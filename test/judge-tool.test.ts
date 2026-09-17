@@ -374,12 +374,14 @@ describe("judge.json tool rails", () => {
     ).toThrow("must be a promoted recipe");
   });
 
-  test("an unnamed question is unknown when a judged field was clipped, decided when a field is absent on the tier or dropped whole by the row cap (codex)", async () => {
+  test("an unnamed question is unknown when a judged field was clipped or dropped whole by the row cap, decided when a field is merely absent on the tier (codex)", async () => {
     const { env: e } = env(lane());
     const rows = [
       { headline: "SDR at Glean", roles: Array.from({ length: 40 }, (_, i) => `role ${i}`) }, // clipped to 20: unknown
       { headline: "SDR at Glean" }, // roles absent on this tier: decidable on the headline
-      { headline: "SDR at Glean", roles: Array.from({ length: 25 }, () => "y".repeat(300)) }, // dropped whole by the row cap: decidable
+      // the SDR evidence sits inside a roles array too big to fit whole: dropped, and the low
+      // score must NOT become a rejection (losing more evidence never enables a no)
+      { headline: "Product manager", roles: Array.from({ length: 50 }, () => "y".repeat(300)) },
     ];
     const out = JSON.parse(
       await runJudgeTool(
@@ -394,8 +396,9 @@ describe("judge.json tool rails", () => {
         e,
       ),
     );
-    expect(out.unknown).toBe(1);
-    expect(out.matched + out.rejected).toBe(2);
+    expect(out.unknown).toBe(2);
+    expect(out.rejected).toBe(0);
+    expect(out.matched + out.rejected).toBe(1);
   });
 
   test("recipes rails: defaults, strict keys, promoted hashes", () => {
@@ -609,12 +612,12 @@ describe("runJudgeTool", () => {
     );
     expect(clipped.unknown).toBe(1);
     expect(clipped.unknown_rows[0].missing).toEqual(["roles"]);
-    // a field pushed past the 4,000-char row cap is incomplete
+    // a field pushed past the row cap is incomplete (two 20-item arrays at the item cap overflow it)
     const big = [
       {
         roles: Array.from({ length: 20 }, () => "r".repeat(300)),
         location: "l".repeat(1_500),
-        education: ["BS 2024"],
+        education: Array.from({ length: 20 }, () => "e".repeat(300)),
       },
     ];
     const dropped = JSON.parse(

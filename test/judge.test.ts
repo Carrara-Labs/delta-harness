@@ -316,13 +316,13 @@ describe("state assembly", () => {
     const cb = JSON.parse((tagResult(clippedRows, policy, ev) as { text: string }).text)._judge;
     expect(cb.unknown).toEqual([0]);
     expect(cb.matched).toEqual([1]);
-    // dropped whole by the row cap: one field too large to fit is absent to the judge, decided
-    // 25 items of 300 chars: bounded to 20 they still overflow the row, so the field is dropped
-    const oversize = Array.from({ length: 25 }, () => "y".repeat(300));
-    const droppedRows = `{"output":{"data":[{"headline":"PM","roles":${JSON.stringify(oversize)}},{"headline":"PM"}]}}`;
+    // dropped whole by the row cap (a field that still overflows once bounded): lost evidence,
+    // the row stays unknown for an unnamed question, never decided on what survived
+    const oversize = Array.from({ length: 20 }, () => "y".repeat(300)).concat(["z".repeat(6_000)]);
+    const droppedRows = `{"output":{"data":[{"headline":"PM","roles":${JSON.stringify(oversize)},"education":${JSON.stringify(Array.from({ length: 20 }, () => "e".repeat(300)))}},{"headline":"PM"}]}}`;
     const db = JSON.parse((tagResult(droppedRows, policy, ev) as { text: string }).text)._judge;
-    expect(db.unknown).toEqual([]);
-    expect(db.matched).toEqual([0, 1]);
+    expect(db.unknown).toEqual([0]);
+    expect(db.matched).toEqual([1]);
     // the block must survive a cap whole: too many rows for the bound, nothing is tagged
     const big = {
       ...d,
@@ -371,12 +371,11 @@ describe("state assembly", () => {
     expect((p.roles as string[])[0]?.length).toBeLessThanOrEqual(301);
     expect(typeof p.nested).toBe("string"); // clipped JSON, never a live object
     expect(JSON.stringify(p).length).toBeLessThanOrEqual(4_100);
-    const big = projectRow(
-      Object.fromEntries(["a", "b", "c", "d", "e", "f"].map((k) => [k, k.repeat(3_000)])),
-      ["a", "b", "c", "d", "e", "f"],
-    );
-    expect(big.e).toBeDefined();
-    expect(big.f).toBeUndefined(); // over the 6,000-char row cap: the field is dropped whole, and flagged
+    // thirteen 1,000-char strings (each at the string cap) overflow the 12,000-char row cap
+    const keys = "abcdefghijklm".split("");
+    const big = projectRow(Object.fromEntries(keys.map((k) => [k, k.repeat(3_000)])), keys);
+    expect(big.k).toBeDefined();
+    expect(big.m).toBeUndefined(); // over the row cap: the field is dropped whole, and flagged
     expect(big._truncated).toBe(true);
   });
 
