@@ -187,6 +187,19 @@ function incompleteFields(proj: Record<string, unknown>, fields: string[]): stri
   });
 }
 
+/** Bound a returned row STRUCTURALLY: drop trailing fields until the JSON fits, never cut the
+ * text (a mid-string cut is not JSON and would lose the whole result). */
+export function boundData(data: Record<string, unknown>, max: number): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...data };
+  const keys = Object.keys(out);
+  while (keys.length && JSON.stringify(out).length > max) {
+    const k = keys.pop() as string;
+    delete out[k];
+    out[TRUNCATED_KEY] = true;
+  }
+  return out;
+}
+
 export async function runJudgeTool(
   raw: Record<string, unknown>,
   env: JudgeToolEnv,
@@ -335,10 +348,10 @@ export async function runJudgeTool(
         delete data[CLIPPED_KEY];
         delete data[TRUNCATED_KEY];
       }
-      const slim = data
-        ? JSON.parse(JSON.stringify(data).slice(0, RETURN_ROW_CHARS * 4))
-        : undefined;
-      matches.push({ ...scoreRec, ...(slim ? { data: slim } : {}) });
+      matches.push({
+        ...scoreRec,
+        ...(data ? { data: boundData(data, RETURN_ROW_CHARS * 4) } : {}),
+      });
     }
   }
   env.emitDecision({

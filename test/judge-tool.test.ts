@@ -192,6 +192,19 @@ describe("projection keys and binding", () => {
   });
 });
 
+describe("round 4 edges", () => {
+  test("a returned row is bounded structurally: always valid JSON, trailing fields dropped and flagged", async () => {
+    const { boundData } = await import("../src/judge-tool");
+    const wide = { a: "x".repeat(2_000), b: "y".repeat(2_000), c: "z".repeat(2_000) };
+    const b = boundData(wide, 4_800);
+    expect(JSON.parse(JSON.stringify(b))).toEqual(b);
+    expect(b.c).toBeUndefined();
+    expect(b._truncated).toBe(true);
+    expect(JSON.stringify(b).length).toBeLessThanOrEqual(4_800);
+    expect(boundData({ a: "short" }, 4_800)).toEqual({ a: "short" });
+  });
+});
+
 describe("round 3 edges", () => {
   test("flattened-key collisions are refused; criteria references bind and count as dependencies; nested clipping is flagged", async () => {
     const r = rails();

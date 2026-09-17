@@ -516,9 +516,10 @@ export async function executeRun(
       // The run's own ceiling, net of every outstanding reservation (research children hold
       // theirs in `reservedCost`; a judge reservation joins the same pool so neither side can
       // read the remainder the other already holds).
+      // `remainingBudget` already nets out usage.costUsd, which the charge below joins; the
+      // research children's reservations are the only outstanding commitments not yet in it.
       if (usd > remainingBudget().maxCostUsd - reservedCost) return 0;
       judgeUsd += usd;
-      reservedCost += usd;
       // Charged at reservation time: a crash between here and settle leaves the estimate on
       // the run's cost (conservative), never a free request.
       addUsage(usage, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, costUsd: usd });
@@ -527,7 +528,6 @@ export async function executeRun(
     },
     settle: (granted, charged) => {
       judgeUsd += charged - granted;
-      reservedCost -= granted;
       addUsage(usage, {
         input: 0,
         output: 0,
