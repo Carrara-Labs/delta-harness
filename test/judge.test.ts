@@ -255,6 +255,15 @@ describe("state assembly", () => {
     expect(() =>
       parseJudgeFile(withRows({ ask: { from: "run.input", after: "Q:", thread: 9 } })),
     ).toThrow("ask.thread");
+    // without an end marker, history never rides: refused at validation, and a no-op if it got through
+    expect(() =>
+      parseJudgeFile(withRows({ ask: { from: "run.input", after: "Q:", thread: 2 } })),
+    ).toThrow("ask.thread needs ask.until");
+    expect(
+      resolveThreadAsk({ from: "run.input", after: "QUESTION:", thread: 1 }, "QUESTION: now", [
+        "QUESTION: earlier Routing: private card",
+      ]),
+    ).toBe("now");
   });
 
   test("buildRequest rewrites `row` per index and scrubs every leaf, the ask included, even a newline-bearing secret", () => {

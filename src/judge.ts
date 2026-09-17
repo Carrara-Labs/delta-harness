@@ -360,6 +360,8 @@ function parseAsk(v: unknown, at: (m: string) => Error): JudgeAsk {
       (v.thread as number) > THREAD_ASK_MAX)
   )
     throw at(`ask.thread must be an integer 0..${THREAD_ASK_MAX}`);
+  if (v.thread && v.until === undefined)
+    throw at("ask.thread needs ask.until: history is only extracted between both markers");
   return {
     from: "run.input",
     after: v.after,
@@ -414,7 +416,9 @@ export function resolveThreadAsk(
 ): string | undefined {
   const current = resolveAsk(ask, runInput);
   if (current === undefined) return undefined;
-  if ("literal" in ask || !ask.thread) return current;
+  // History rides only when the policy names BOTH markers: without `until` the operator has not
+  // said where an ask ends, and a card's tail (token, routing) must never travel blind.
+  if ("literal" in ask || !ask.thread || !ask.until) return current;
   // An EARLIER input is only ever used when both markers frame it: without the end marker the
   // extraction would run to the end of that card (its token and routing text included), which is
   // acceptable for the current ask the operator can see, never for history sent blind.
