@@ -60,6 +60,7 @@ function buildDeps(cfg: Config, dbPath: string): Deps {
       codeCli: cfg.codeCli,
       selfCmd: selfCmd(),
       subagentDepth: cfg.subagentDepth,
+      ...(cfg.judgeTool ? { judgeTool: true } : {}),
       ...(cfg.controlUrl ? { controlUrl: cfg.controlUrl } : {}),
       ...(cfg.controlToken ? { controlToken: cfg.controlToken } : {}),
       vault,
@@ -90,7 +91,7 @@ function buildDeps(cfg: Config, dbPath: string): Deps {
   // every run), built only when the key + egress authorization are present AND a policy exists.
   if (cfg.judge) registerSecretValue("DELTA_JUDGE_KEY", cfg.judge.key); // an echoing endpoint never lands the key in a row or an event
   const judge =
-    cfg.judge && cfg.judgePolicies.length
+    cfg.judge && (cfg.judgePolicies.length || cfg.judgeTool)
       ? new JudgeLane({
           policies: cfg.judgePolicies,
           client: makeJudgeClient({
@@ -109,6 +110,7 @@ function buildDeps(cfg: Config, dbPath: string): Deps {
     chat,
     ...(chatUtility ? { chatUtility } : {}),
     ...(judge ? { judge } : {}),
+    ...(judge && cfg.judgeTool ? { judgeTool: cfg.judgeTool } : {}),
     tools,
     workspace: cfg.workspace,
     scratchDir: cfg.scratchDir,

@@ -17,7 +17,8 @@ import { listArtifacts, readArtifact, readTodo, searchHistory, writeTodo } from 
 import { type Events, emitUtilityCall, type Spine } from "./events";
 import { expandImageMarkers } from "./files";
 import { hydrate, type RecalledMemory, recallAgentMemory } from "./hydrate";
-import type { JudgeLane } from "./judge";
+import type { JudgeLane, JudgeToolRails } from "./judge";
+import { runJudgeTool } from "./judge-tool";
 import type { Policy } from "./policy";
 import { renderPolicy } from "./policy";
 import { getProfile, grantSelfWrite, SAFE_FLOOR } from "./profiles";
@@ -151,6 +152,8 @@ export type Deps = {
   /** The judge lane (judge.ts): shadow judgments on tool results per the bundle's judge.json.
    * Absent → no policy fires. Never changes a result in this slice. */
   judge?: JudgeLane;
+  /** Rails for the agent-callable `judge` tool; present only when the operator enabled it. */
+  judgeTool?: JudgeToolRails;
   tools: Tools;
   workspace: string;
   /** Engine scratch root; defaults to the workspace (see config.scratchDir). */
@@ -455,7 +458,9 @@ export async function executeRun(
     return map;
   };
   let researchSeq = 0; // distinct artifact dirs per `research` call within this run
-  let researchInFlight = false; // at most one research batch per turn (bounds N + budget across calls)
+  let researchInFlight = false;
+  /** Dollars this run spent on the judge tool; the operator's per-run rail compares against it. */
+  let judgeSpentUsd = 0; // at most one research batch per turn (bounds N + budget across calls)
   // Turn-failure integrity (0.2.7): a `remember` write commits DELTA.md the instant it succeeds
   // (durable, snapshotted) — even if the turn later hits the budget wall. Track it so finalize can
   // acknowledge the committed side effect instead of returning a bare "failed", which reads as
@@ -510,6 +515,47 @@ export async function executeRun(
     // policy) and start resident on the parent's pinned set, searching for the rest. `researchSeq`
     // keeps each call's artifacts on distinct paths; the in-flight guard stops two concurrent
     // `research` calls in one turn from each admitting N children and over-spending the budget (codex).
+    // The agent-callable `judge` tool (slice 2): bound to THIS run's journal (a call id is a
+    // handle, never a path), charged to this run, with the run's cancellation and a per-run
+    // dollar rail the operator set. Absent unless the lane and the rails are configured.
+    ...(deps.judge && deps.judgeTool
+      ? {
+          judgeTool: (args: Record<string, unknown>) =>
+            runJudgeTool(args, {
+              lane: deps.judge as JudgeLane,
+              rails: deps.judgeTool as JudgeToolRails,
+              callResult: (callId) => {
+                const row = db
+                  .query(
+                    "SELECT tool, result FROM journal WHERE run_id = ? AND call_id = ? AND status = 'done'",
+                  )
+                  .get(run.id, callId) as { tool: string; result: string | null } | null;
+                return row?.result != null ? { tool: row.tool, result: row.result } : null;
+              },
+              spentUsd: () => judgeSpentUsd,
+              charge: (usd) => {
+                judgeSpentUsd += usd;
+                addUsage(usage, {
+                  input: 0,
+                  output: 0,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  total: 0,
+                  costUsd: usd,
+                });
+                db.query("UPDATE runs SET usage = ? WHERE id = ?").run(
+                  JSON.stringify(usage),
+                  run.id,
+                );
+              },
+              emitCall: (attrs) => events.emit("judge.call", { ...spine, turn: stepCount }, attrs),
+              emitDecision: (attrs) =>
+                events.emit("judge.decision", { ...spine, turn: stepCount }, attrs),
+              ...(opts.signal ? { signal: opts.signal } : {}),
+              ...(runInputOf(run) !== undefined ? { runInput: runInputOf(run) as string } : {}),
+            }),
+        }
+      : {}),
     research: async (tasks) => {
       if (researchInFlight)
         return "[tool error] a research batch is already running this turn — wait for it to finish";

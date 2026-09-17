@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
 import { BrokerCredential } from "./broker";
-import { type JudgePolicy, parseJudgeFile } from "./judge";
+import { type JudgePolicy, type JudgeToolRails, parseJudgeFile } from "./judge";
 import type { McpServerConfig } from "./mcp";
 import { deriveContextCeiling, maxSafeCeiling, parsePrices } from "./pricing";
 import { getProfile } from "./profiles";
@@ -140,6 +140,8 @@ export type Config = {
    * boot (a bad judge.json fails boot, named) and are empty when the file is absent. */
   judge?: { url: string; key: string; model: string; timeoutMs: number; pricePerMtok: number };
   judgePolicies: JudgePolicy[];
+  /** Operator rails for the agent-callable `judge` tool (judge.json `tool`); absent = no tool. */
+  judgeTool?: JudgeToolRails;
   /** Control-plane base URL for self-scheduling (Sprint 4). Absent → the schedule tools
    * aren't registered (a non-CP-wired dev binary boots fine without them). */
   controlUrl?: string;
@@ -232,12 +234,14 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   // and an explicit egress authorization enable it. A key alone is not consent to send projected
   // tool-result rows to a third party, so without DELTA_JUDGE_EGRESS=1 the lane stays off and
   // boot says so once. Parsed here so a malformed file is a boot failure with the field named.
-  const judgePolicies = safeMode
-    ? []
-    : parseJudgeFile(readIfExists(resolve(workspaceDir, "judge.json"))).policies;
+  const judgeFile = safeMode
+    ? { version: 1 as const, policies: [] }
+    : parseJudgeFile(readIfExists(resolve(workspaceDir, "judge.json")));
+  const judgePolicies = judgeFile.policies;
+  const judgeTool = judgeFile.tool?.enabled ? judgeFile.tool : undefined;
   const judgeKey = safeMode ? undefined : env.DELTA_JUDGE_KEY?.trim();
   const judgeEgress = env.DELTA_JUDGE_EGRESS === "1";
-  if (judgeKey && judgePolicies.length && !judgeEgress)
+  if (judgeKey && (judgePolicies.length || judgeTool) && !judgeEgress)
     console.warn(
       "[config] judge.json has policies and DELTA_JUDGE_KEY is set, but DELTA_JUDGE_EGRESS=1 is not: the judge lane stays OFF",
     );
@@ -531,6 +535,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     utilityModel: safeMode ? "" : (env.DELTA_UTILITY_MODEL ?? "anthropic/claude-haiku-4.5"),
     ...(judge ? { judge } : {}),
     judgePolicies,
+    ...(judge && judgeTool ? { judgeTool } : {}),
     // Self-scheduling (Sprint 4): the control plane owns the clock (this VM autosuspends).
     ...(env.DELTA_CONTROL_URL ? { controlUrl: env.DELTA_CONTROL_URL } : {}),
     ...(env.DELTA_CONTROL_TOKEN ? { controlToken: env.DELTA_CONTROL_TOKEN } : {}),

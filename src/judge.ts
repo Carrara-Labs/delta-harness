@@ -59,7 +59,30 @@ export type JudgePolicy = {
   max_rows: number;
 };
 
-export type JudgeFile = { version: 1; policies: JudgePolicy[] };
+/** Operator rails for the agent-callable `judge` tool (slice 2). Everything the agent may do with
+ * the judge sits inside these numbers; the agent picks fields and questions, the operator decides
+ * whether the tool exists, which fields may be judged or returned, and the spend. */
+export type JudgeToolRails = {
+  enabled: boolean;
+  /** Fields the agent may judge or return, per source tool name; `*` is the default list. */
+  fields: Record<string, string[]>;
+  budget: {
+    max_cost_per_run_usd: number;
+    max_rows_per_call: number;
+    max_questions: number;
+    deadline_ms: number;
+  };
+  /** Which source forms the tool accepts. */
+  sources: { call_id: boolean; inline: boolean };
+};
+
+export type JudgeFile = { version: 1; policies: JudgePolicy[]; tool?: JudgeToolRails };
+export const TOOL_DEFAULTS: JudgeToolRails["budget"] = {
+  max_cost_per_run_usd: 0.25,
+  max_rows_per_call: 500,
+  max_questions: 8,
+  deadline_ms: 30_000,
+};
 
 export const JUDGE_DEFAULTS = { batch: 5, max_rows: 200 } as const;
 /** Caps on what one request carries: the state is what leaves the box. */
@@ -108,8 +131,10 @@ export function parseJudgeFile(raw: string | undefined): JudgeFile {
   }
   if (!isObj(parsed)) throw new Error("judge.json: must be a JSON object");
   if (parsed.version !== 1) throw new Error("judge.json: version must be 1");
-  if (!isObj(parsed.policies))
+  if (parsed.policies !== undefined && !isObj(parsed.policies))
     throw new Error("judge.json: policies must be an object keyed by policy name");
+  const tool = parsed.tool === undefined ? undefined : parseToolRails(parsed.tool);
+  if (!parsed.policies) return { version: 1, policies: [], ...(tool ? { tool } : {}) };
   const policies: JudgePolicy[] = [];
   const tools = new Set<string>();
   for (const [name, v] of Object.entries(parsed.policies)) {
@@ -121,7 +146,86 @@ export function parseJudgeFile(raw: string | undefined): JudgeFile {
     tools.add(p.tool);
     policies.push(p);
   }
-  return { version: 1, policies };
+  return { version: 1, policies, ...(tool ? { tool } : {}) };
+}
+
+const TOOL_KEYS: ReadonlySet<string> = new Set(["enabled", "fields", "budget", "sources"]);
+function parseToolRails(v: unknown): JudgeToolRails {
+  const at = (msg: string) => new Error(`judge.json: tool: ${msg}`);
+  if (!isObj(v)) throw at("must be an object");
+  for (const k of Object.keys(v)) if (!TOOL_KEYS.has(k)) throw at(`unknown key "${k}"`);
+  if (typeof v.enabled !== "boolean") throw at("enabled must be true or false");
+  const fields: Record<string, string[]> = {};
+  if (v.fields !== undefined) {
+    if (!isObj(v.fields)) throw at("fields must be an object of tool name (or *) to field lists");
+    for (const [tool, list] of Object.entries(v.fields)) {
+      if (tool !== "*" && !/^[\w.:-]{1,128}$/.test(tool))
+        throw at(`fields: bad tool name "${tool}"`);
+      if (!Array.isArray(list) || !list.length || !list.every(isPath))
+        throw at(`fields.${tool} must be a non-empty array of dot paths`);
+      fields[tool] = list as string[];
+    }
+  }
+  if (v.enabled && !Object.keys(fields).length)
+    throw at('an enabled tool needs at least one fields list (use "*" for a default)');
+  const b = v.budget === undefined ? {} : v.budget;
+  if (!isObj(b)) throw at("budget must be an object");
+  const num = (k: keyof JudgeToolRails["budget"], lo: number, hi: number) => {
+    const x = b[k] ?? TOOL_DEFAULTS[k];
+    if (typeof x !== "number" || !Number.isFinite(x) || x < lo || x > hi)
+      throw at(`budget.${k} must be a number in ${lo}..${hi}`);
+    return x;
+  };
+  const budget = {
+    max_cost_per_run_usd: num("max_cost_per_run_usd", 0, 100),
+    max_rows_per_call: Math.floor(num("max_rows_per_call", 1, ROWS_MAX)),
+    max_questions: Math.floor(num("max_questions", 1, 8)),
+    deadline_ms: Math.floor(num("deadline_ms", 1_000, 120_000)),
+  };
+  const src = v.sources === undefined ? {} : v.sources;
+  if (!isObj(src)) throw at("sources must be an object");
+  const flag = (k: string) => {
+    const x = src[k] ?? true;
+    if (typeof x !== "boolean") throw at(`sources.${k} must be true or false`);
+    return x;
+  };
+  return {
+    enabled: v.enabled,
+    fields,
+    budget,
+    sources: { call_id: flag("call_id"), inline: flag("inline") },
+  };
+}
+
+/** Validate a question map written by the AGENT (the tool), with the same rules as the file. */
+export function parseQuestions(v: unknown, max: number): Record<string, JudgeQuestion> {
+  const at = (msg: string) => new Error(msg);
+  if (!isObj(v) || !Object.keys(v).length) throw at("questions must be a non-empty object");
+  if (Object.keys(v).length > max) throw at(`at most ${max} questions`);
+  const out: Record<string, JudgeQuestion> = {};
+  for (const [qn, q] of Object.entries(v)) {
+    if (!isIdent(qn)) throw at(`question "${qn}" must be an identifier`);
+    if (!isObj(q)) throw at(`question "${qn}" must be an object`);
+    if (
+      typeof q.instructions !== "string" ||
+      !q.instructions.trim() ||
+      q.instructions.length > 2_000
+    )
+      throw at(`question "${qn}": instructions must be a string of at most 2000 chars`);
+    if (q.criteria !== undefined) {
+      if (!isObj(q.criteria)) throw at(`question "${qn}": criteria must be {true, false}`);
+      for (const [ck, cv] of Object.entries(q.criteria))
+        if ((ck !== "true" && ck !== "false") || typeof cv !== "string" || cv.length > 500)
+          throw at(
+            `question "${qn}": criteria keys are true/false with string values under 500 chars`,
+          );
+    }
+    out[qn] = {
+      instructions: q.instructions,
+      ...(q.criteria ? { criteria: q.criteria as JudgeQuestion["criteria"] } : {}),
+    };
+  }
+  return out;
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
@@ -565,6 +669,8 @@ export type Decision = {
   skipped?: "shape" | "no_ask" | "cooldown" | "max_rows" | "deadline";
   /** Per-row scores for the first thresholded (else first) question: `[row index, noul]`. */
   scores: [number, number][];
+  /** Every question's score per judged row, for the tool's combine step. Local only. */
+  row_scores: [number, Record<string, number>][];
   p10?: number;
   p50?: number;
   calls: number;
@@ -652,6 +758,8 @@ export class JudgeLane {
       deadlineMs?: number;
       /** The run's cancellation; an aborted run stops judging at the next request. */
       signal?: AbortSignal;
+      /** Rows already resolved by the caller (the `judge` tool); `result` is then ignored. */
+      rows?: Record<string, unknown>[];
     },
     onCall: (attrs: CallAttrs) => void,
   ): Promise<Decision> {
@@ -675,6 +783,7 @@ export class JudgeLane {
       rows_capped: 0,
       rows_would_filter: 0,
       scores: [],
+      row_scores: [],
       calls: 0,
       cost_usd: 0,
       input_tokens: 0,
@@ -684,14 +793,17 @@ export class JudgeLane {
     if (this.now() < this.cooldownUntil) return { ...d, skipped: "cooldown" };
     const ask = resolveAsk(policy.ask, input.runInput);
     if (ask === undefined) return { ...d, skipped: "no_ask" };
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(input.result);
-    } catch {
-      return { ...d, skipped: "shape" };
+    let rows = input.rows;
+    if (!rows) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(input.result);
+      } catch {
+        return { ...d, skipped: "shape" };
+      }
+      rows = resolveRows(parsed, policy);
     }
-    const rows = resolveRows(parsed, policy);
-    if (!rows) return { ...d, skipped: "shape" };
+    if (!rows || !rows.length) return { ...d, skipped: "shape" };
     d.rows_in = rows.length;
     if (rows.length > policy.max_rows) {
       d.skipped = "max_rows";
@@ -807,6 +919,7 @@ export class JudgeLane {
           }
           d.rows_judged++;
           d.scores.push([start + j, round3(scores[key ?? ""] ?? 0)]);
+          d.row_scores.push([start + j, scores]);
           const th = policy.threshold;
           if (th && Object.keys(th).every((k) => (scores[k] ?? 1) < (th[k] ?? 0)))
             d.rows_would_filter++;

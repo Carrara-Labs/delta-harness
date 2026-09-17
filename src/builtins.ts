@@ -26,6 +26,7 @@ import {
   sniffMime,
   trashFile,
 } from "./files";
+import { JUDGE_TOOL_DESCRIPTION } from "./judge-tool";
 import type { Usage } from "./provider";
 import { currentSelf, looksLikeSpineEcho } from "./self";
 import { assertPublicUrl } from "./ssrf";
@@ -47,6 +48,9 @@ export type BuiltinConfig = {
   /** Command prefix that re-invokes this binary; `run <task>` gets appended. */
   selfCmd: string[];
   subagentDepth: number;
+  /** The operator enabled the agent-callable `judge` tool (judge.json `tool.enabled` + the lane);
+   * the tool is registered only then, so its description never rides a spine that cannot use it. */
+  judgeTool?: boolean;
   /** Control-plane base URL + this VM's gateway token — enables the self-scheduling tools
    * (Sprint 4). Both absent → the tools aren't registered (graceful-off for dev binaries). */
   controlUrl?: string;
@@ -948,6 +952,61 @@ export function builtinTools(
       if (!preclaimed) (claim as { release?: () => void } | undefined)?.release?.();
     }
   };
+
+  // The agent-callable `judge` tool (judge lane, slice 2). Registered whenever the engine offers
+  // its hands on the context (the lane + the operator's rails exist); NOT read-only on purpose:
+  // it sends projected rows to a vendor and spends the run's budget, so a research child never
+  // inherits it unless the operator says so in a later slice.
+  if (cfg.judgeTool)
+    add({
+      name: "judge",
+      description: JUDGE_TOOL_DESCRIPTION,
+      parameters: {
+        type: "object",
+        properties: {
+          source: {
+            type: "object",
+            description:
+              "{call_id: <a tool call id of this run whose result holds rows>} or {rows: [...]} (at most 200 inline)",
+          },
+          tool: {
+            type: "string",
+            description: "the tool that produced the rows (names the operator's field list)",
+          },
+          ask: { type: "string", description: "what the user is looking for, in one paragraph" },
+          judge_fields: {
+            type: "array",
+            items: { type: "string" },
+            description: "row fields the judge may read (operator-allowlisted)",
+          },
+          return_fields: {
+            type: "array",
+            items: { type: "string" },
+            description:
+              "row fields returned per match (operator-allowlisted); omit for scores only",
+          },
+          questions: {
+            type: "object",
+            description:
+              "{id: {instructions, criteria?: {true, false}}}, 1 to 8 yes/no questions, each about one property visible in judge_fields",
+          },
+          combine: {
+            type: "object",
+            description: "{all: [ids]} or {any: [ids]}; default: all questions",
+          },
+          threshold: { type: "number", description: "probability that counts as yes, default 0.5" },
+          return: { type: "string", enum: ["matches", "scores", "counts"] },
+        },
+        required: ["source", "ask", "judge_fields", "questions"],
+      },
+      idempotent: true,
+      timeoutMs: 0, // bounded by the operator's deadline_ms rail, not the tool default
+      execute: async (args, ctx) => {
+        if (!ctx.judgeTool)
+          return "[tool error] judge is not available in this context (no judge lane, or the operator did not enable the tool)";
+        return ctx.judgeTool(args);
+      },
+    });
 
   if (cfg.subagentDepth < 1) {
     add({

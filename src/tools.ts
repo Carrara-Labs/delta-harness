@@ -76,6 +76,9 @@ export type ToolCtx = {
    * and get back a distilled summary + artifact path per task. Absent in a research child (depth
    * cap) and in bare/oneshot contexts. */
   research?: (tasks: string[]) => Promise<string>;
+  /** The `judge` tool's hands (judge lane, slice 2): run an agent-designed judgment over rows of
+   * this run through the operator's rails. Absent unless the lane and the rails are configured. */
+  judgeTool?: (args: Record<string, unknown>) => Promise<string>;
   signal?: AbortSignal;
   /** The run's provider — for tools that need a model call (eval_n judging,
    * result summarization). Absent in bare tool contexts. */
