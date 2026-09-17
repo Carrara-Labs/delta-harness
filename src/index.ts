@@ -9,7 +9,15 @@ import { dirname, resolve } from "node:path";
 import cockpitHtml from "../assets/cockpit.html" with { type: "text" };
 import { builtinTools } from "./builtins";
 import { FIXED_OPERATOR_FILES, SELF_FILE } from "./bundle";
-import { cliBundle, cliDev, cliInit, cliJudgeTest, cliSend, cliWatch } from "./cli";
+import {
+  cliBundle,
+  cliDev,
+  cliInit,
+  cliJudgePromote,
+  cliJudgeTest,
+  cliSend,
+  cliWatch,
+} from "./cli";
 import { type Config, devConfigView, loadConfig } from "./config";
 import { openDb } from "./db";
 import { Events } from "./events";
@@ -201,6 +209,8 @@ Usage:
   delta judge test <fixture.json>
                         dry-run the judge lane on one saved tool result: no network,
                         prints the ask, rows and the exact first request
+  delta judge promote <name|file.json>
+                        print the hash to pin in judge.json for a saved recipe
   delta --version       print the version
 
 Docs: https://deltaharness.dev`);
@@ -214,6 +224,8 @@ if (process.argv[2] === "watch") process.exit(await cliWatch(process.argv.slice(
 // variable would block the operator from seeing what the judge would send).
 if (process.argv[2] === "judge" && process.argv[3] === "test")
   process.exit(await cliJudgeTest(process.argv.slice(4), process.env));
+if (process.argv[2] === "judge" && process.argv[3] === "promote")
+  process.exit(await cliJudgePromote(process.argv.slice(4)));
 
 const cfg = loadConfig();
 

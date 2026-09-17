@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -186,5 +186,45 @@ describe("delta judge test", () => {
     const bad = await run({}, [join(dir, "missing.json")]);
     expect(bad.code).toBe(1);
     expect(bad.err).toContain("cannot read");
+  });
+
+  test("delta judge promote prints the pin for a recipe file, refuses a malformed one", async () => {
+    const rdir = join(dir, "skills", "judge");
+    mkdirSync(rdir, { recursive: true });
+    const file = {
+      schema_version: 1,
+      name: "fits",
+      purpose: "generic fit",
+      definition: {
+        judge_fields: ["headline"],
+        questions: { q: { instructions: "Does `row` fit?" } },
+        threshold: 0.3,
+        return: "matches",
+      },
+      provenance: {
+        author_run: "run-x",
+        created: "2026-09-17T00:00:00.000Z",
+        model: "jev-1.13.0",
+        engine: "0.2.18",
+      },
+    };
+    writeFileSync(join(rdir, "fits.json"), JSON.stringify(file));
+    const p = Bun.spawn(["bun", "src/index.ts", "judge", "promote", join(rdir, "fits.json")], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, code] = await Promise.all([new Response(p.stdout).text(), p.exited]);
+    expect(code).toBe(0);
+    const o = JSON.parse(out);
+    expect(o.hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(o.pin.tool.recipes.promoted.fits).toBe(o.hash);
+    writeFileSync(join(rdir, "bad.json"), "{}");
+    const q = Bun.spawn(["bun", "src/index.ts", "judge", "promote", join(rdir, "bad.json")], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [err, code2] = await Promise.all([new Response(q.stderr).text(), q.exited]);
+    expect(code2).toBe(1);
+    expect(err).toContain("schema_version");
   });
 });

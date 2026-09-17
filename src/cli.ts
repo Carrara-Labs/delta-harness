@@ -527,3 +527,43 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
     return 1;
   }
 }
+
+/** `delta judge promote <name|path.json>`: print the `promoted` line for a recipe file, i.e. the
+ * hash the operator pins in judge.json (`tool.recipes.promoted`). The file is parsed the way a
+ * run would load it and the hash recomputed from its normalized definition, so what is pinned
+ * is exactly what would run. Nothing is written. */
+export async function cliJudgePromote(argv: string[]): Promise<number> {
+  const { parseRecipeFile, recipeHash, RECIPE_DIR, RECIPE_NAME } = await import("./judge-recipes");
+  const arg = argv[0];
+  if (!arg || argv.includes("--help")) {
+    console.error("usage: delta judge promote <name | path/to/recipe.json>");
+    return 2;
+  }
+  const path = arg.endsWith(".json") ? resolve(arg) : resolve(RECIPE_DIR, `${arg}.json`);
+  const name = path.slice(path.lastIndexOf("/") + 1, -".json".length);
+  if (!RECIPE_NAME.test(name)) {
+    console.error(`judge promote: "${name}" is not a recipe name (${RECIPE_NAME.source})`);
+    return 1;
+  }
+  try {
+    const file = parseRecipeFile(readFileSync(path, "utf8"), name);
+    const hash = recipeHash(file.definition);
+    console.log(
+      JSON.stringify(
+        {
+          recipe: name,
+          purpose: file.purpose,
+          author_run: file.provenance.author_run,
+          hash,
+          pin: { tool: { recipes: { promoted: { [name]: hash } } } },
+        },
+        null,
+        2,
+      ),
+    );
+    return 0;
+  } catch (e) {
+    console.error(`judge promote: ${e instanceof Error ? e.message : String(e)}`);
+    return 1;
+  }
+}
