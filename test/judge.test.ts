@@ -273,6 +273,16 @@ describe("state assembly", () => {
     };
     expect(tagResult('{"x":1}', policy, big)).toBeUndefined();
     expect(tagResult('{"x":1}', policy, big, 100_000)).toBeDefined();
+    // leading whitespace counts toward the head the cap keeps
+    const small = {
+      ...d,
+      rows_in: 1,
+      rows_judged: 1,
+      row_scores: [[0, { fits: 0.9 }]] as [number, Record<string, number>][],
+    };
+    const padded = `${" ".repeat(900)}{"x":1}`;
+    expect(tagResult(padded, policy, small, 1000)).toBeUndefined();
+    expect(tagResult(padded, policy, small, 2000)).toBeDefined();
   });
 
   test("getPath walks own properties and indices only", () => {

@@ -569,7 +569,8 @@ export function tagResult(
   };
   // The block must survive the result cap whole (it sits at the head, the cap keeps a head):
   // a page too large to tag within the bound is left untouched rather than tagged in part.
-  if (JSON.stringify(block).length + 12 > maxChars) return undefined;
+  // Measured from the start of the result: whatever precedes the brace sits in the head too.
+  if (open + 1 + JSON.stringify(block).length + 12 > maxChars) return undefined;
   const rest = result.slice(open + 1);
   const empty = rest.trim() === "}";
   return `${result.slice(0, open + 1)}"_judge":${JSON.stringify(block)}${empty ? "" : ","}${rest}`;
