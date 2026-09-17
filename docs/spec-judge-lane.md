@@ -92,6 +92,11 @@ Fields:
   `payload._bulk` on `kitchen-sink/bulk/profile` pages), never inferred from shape: a one-column
   tuple holding an array is byte-identical to a match list, and a guess would judge corrupted
   evidence where the right answer is to abstain.
+- `kind`: optional, `{"path": "payload._rows_kind", "is": "person"}`. When the path resolves
+  to a string on a result and it is not `is`, the result is skipped (`kind`) with nothing sent:
+  company-search answers at the people path on Aperture, and a person question over company
+  rows filters every one of them. Declared by the producer per page; an undeclared page is
+  judged as before.
 - `row_fields`: required, non-empty, the dot paths copied from each row into the state.
   Nothing else leaves the box. Each value is bounded (1,000 chars per string, 12 items per
   array with 300 chars each, objects as clipped JSON), the whole row under 4,000 chars; a
