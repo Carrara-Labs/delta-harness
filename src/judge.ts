@@ -31,7 +31,20 @@ export type JudgeQuestion = {
 /** What `ask` is: the text of the run's input after a marker (up to an optional end marker), or a
  * literal. A marker, not a regex: linear, and it forces the operator to name the part of the input
  * that is the user's ask rather than ship the whole dispatch card. */
-export type JudgeAsk = { from: "run.input"; after: string; until?: string } | { literal: string };
+export type JudgeAsk =
+  | {
+      from: "run.input";
+      after: string;
+      until?: string;
+      /** On a follow-up, prepend up to this many EARLIER asks of the same thread (each extracted
+       * with the same markers), oldest first: "narrow to SF or NY" means nothing without the ask
+       * it narrows. Default 0. */
+      thread?: number;
+    }
+  | { literal: string };
+export const THREAD_ASK_MAX = 8;
+/** The combined ask when earlier turns ride along; the per-turn cap stays ASK_CHARS. */
+export const THREAD_ASK_CHARS = 6_000;
 
 export type JudgePolicy = {
   name: string;
@@ -340,9 +353,17 @@ function parseAsk(v: unknown, at: (m: string) => Error): JudgeAsk {
     (typeof v.until !== "string" || !v.until || v.until.length > MARKER_MAX_CHARS)
   )
     throw at(`ask.until must be a marker of 1..${MARKER_MAX_CHARS} chars`);
+  if (
+    v.thread !== undefined &&
+    (!Number.isInteger(v.thread) ||
+      (v.thread as number) < 0 ||
+      (v.thread as number) > THREAD_ASK_MAX)
+  )
+    throw at(`ask.thread must be an integer 0..${THREAD_ASK_MAX}`);
   return {
     from: "run.input",
     after: v.after,
+    ...(v.thread !== undefined ? { thread: v.thread as number } : {}),
     ...(typeof v.until === "string" ? { until: v.until } : {}),
   };
 }
@@ -381,6 +402,28 @@ export function resolveAsk(ask: JudgeAsk, runInput: string | undefined): string 
   } else text = scrubText(rest);
   text = text.trim().slice(0, ASK_CHARS);
   return text ? text : undefined;
+}
+
+/** The ask for a run WITH the thread it continues: the current ask (required) preceded by the
+ * earlier asks of the same session the policy allows, each extracted with the same markers,
+ * oldest first, so a follow-up ("narrow to SF or NY") is judged against what it narrows. */
+export function resolveThreadAsk(
+  ask: JudgeAsk,
+  runInput: string | undefined,
+  priorInputs: readonly string[],
+): string | undefined {
+  const current = resolveAsk(ask, runInput);
+  if (current === undefined) return undefined;
+  if ("literal" in ask || !ask.thread) return current;
+  const earlier = priorInputs
+    .slice(-ask.thread)
+    .map((p) => resolveAsk(ask, p))
+    .filter((p): p is string => p !== undefined);
+  if (!earlier.length) return current;
+  const text = `Earlier in this conversation the user asked, in order:\n${earlier
+    .map((p, i) => `${i + 1}. ${p}`)
+    .join("\n")}\nNow the user asks: ${current}`;
+  return text.length <= THREAD_ASK_CHARS ? text : `${text.slice(0, THREAD_ASK_CHARS - 1)}…`;
 }
 
 // --- the wire ---
@@ -848,6 +891,8 @@ export class JudgeLane {
     input: {
       result: string;
       runInput: string | undefined;
+      /** Earlier runs' inputs in the same thread, oldest first (the engine supplies them). */
+      priorInputs?: readonly string[];
       callId: string;
       deadlineMs?: number;
       /** The run's cancellation; an aborted run stops judging at the next request. */
@@ -886,7 +931,7 @@ export class JudgeLane {
       model: this.cfg.model,
     };
     if (this.now() < this.cooldownUntil) return { ...d, skipped: "cooldown" };
-    const ask = resolveAsk(policy.ask, input.runInput);
+    const ask = resolveThreadAsk(policy.ask, input.runInput, input.priorInputs ?? []);
     if (ask === undefined) return { ...d, skipped: "no_ask" };
     let rows = input.rows;
     if (!rows) {

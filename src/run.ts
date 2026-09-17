@@ -21,8 +21,8 @@ import {
   type JudgeLane,
   type JudgeToolRails,
   outboundChars,
-  resolveAsk,
   resolveRows,
+  resolveThreadAsk,
 } from "./judge";
 import { runJudgeTool } from "./judge-tool";
 import type { Policy } from "./policy";
@@ -266,6 +266,21 @@ function runInputOf(run: RunRow): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** The inputs of the earlier runs in this run's session, oldest first, capped: the thread a
+ * follow-up ask continues. */
+function priorInputsOf(db: Database, run: RunRow, max: number): string[] {
+  if (max <= 0) return [];
+  const rows = db
+    .query(
+      "SELECT request FROM runs WHERE session_id = ? AND created_at < ? ORDER BY created_at DESC LIMIT ?",
+    )
+    .all(run.session_id, run.created_at, max) as { request: string }[];
+  return rows
+    .map((x) => runInputOf({ request: x.request } as RunRow))
+    .filter((x): x is string => x !== undefined)
+    .reverse();
 }
 
 export type RunRow = {
@@ -1972,10 +1987,12 @@ async function execCall(
   if (deps.judge && judgePolicy && preCapForJudge !== undefined) {
     // Admission through the run's shared rail: an upper bound on the state (the result itself)
     // plus the questions, or the lane abstains for this result.
+    const priorInputs =
+      "literal" in judgePolicy.ask ? [] : priorInputsOf(db, run, judgePolicy.ask.thread ?? 0);
     const shadowEstimate = (() => {
       try {
         const rows = resolveRows(JSON.parse(preCapForJudge), judgePolicy);
-        const ask = resolveAsk(judgePolicy.ask, runInputOf(run));
+        const ask = resolveThreadAsk(judgePolicy.ask, runInputOf(run), priorInputs);
         if (!rows || ask === undefined) return 0; // judge() will skip shape / no_ask
         return (
           (outboundChars(judgePolicy, ask, rows.slice(0, judgePolicy.max_rows)) / 3) *
@@ -2003,6 +2020,7 @@ async function execCall(
         {
           result: preCapForJudge,
           runInput: runInputOf(run),
+          priorInputs,
           callId: call.id,
           ...(ctx.signal ? { signal: ctx.signal } : {}),
         },

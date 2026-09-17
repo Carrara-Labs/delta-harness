@@ -218,6 +218,29 @@ describe("state assembly", () => {
     expect(performance.now() - t0).toBeLessThan(50);
   });
 
+  test("resolveThreadAsk: a follow-up carries the earlier asks of its thread, oldest first, capped by the policy", async () => {
+    const { resolveThreadAsk } = await import("../src/judge");
+    const a = { from: "run.input" as const, after: "QUESTION:", until: "\n\n", thread: 2 };
+    const prior = [
+      "QUESTION: Pull GTM candidates from infra sellers\n\nRouting",
+      "QUESTION: Narrow to SF or NY\n\nRouting",
+      "noise without a marker",
+    ];
+    const out = resolveThreadAsk(
+      a,
+      "QUESTION: remove anyone who moved in the last 6 months\n\nRouting",
+      prior,
+    );
+    expect(out).toBe(
+      "Earlier in this conversation the user asked, in order:\n1. Narrow to SF or NY\nNow the user asks: remove anyone who moved in the last 6 months",
+    );
+    expect(resolveThreadAsk({ ...a, thread: 0 }, "QUESTION: x", prior)).toBe("x");
+    expect(resolveThreadAsk(a, "no marker", prior)).toBeUndefined(); // the current ask is required
+    expect(() =>
+      parseJudgeFile(withRows({ ask: { from: "run.input", after: "Q:", thread: 9 } })),
+    ).toThrow("ask.thread");
+  });
+
   test("buildRequest rewrites `row` per index and scrubs every leaf, the ask included, even a newline-bearing secret", () => {
     resetSecretRegistry();
     registerSecretValue("RUN_TOKEN", "tok_abc123secret");
