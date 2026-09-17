@@ -549,6 +549,57 @@ describe("runJudgeTool", () => {
     expect(spent()).toBeLessThanOrEqual(0.0012);
   });
 
+  test("a declared bulk wrapper on the source tool's policy is honoured by call id at both tiers (codex)", async () => {
+    const f = parseJudgeFile(
+      JSON.stringify({
+        version: 1,
+        policies: {
+          p: {
+            on: "tool.result",
+            tool: "search",
+            rows: ["output.data"],
+            bulk: "_bulk",
+            row_fields: ["roles", "education", "headline"],
+            ask: { literal: "x" },
+            questions: { q: { instructions: "Does `row` fit?" } },
+          },
+        },
+      }),
+    );
+    const { client, requests } = fakeClient(TABLE);
+    const l = new JudgeLane({ policies: f.policies, client, pricePerMtok: 1, model: "jev-1.13.0" });
+    // slim bulk: one object per match list; an empty and a two-match list abstain as empty
+    const slim = { _bulk: true, output: { data: [[ROWS[0]], [], [ROWS[1], ROWS[2]], [ROWS[3]]] } };
+    const { env: e1, events } = env(l, {
+      callResult: () => ({ tool: "search", result: JSON.stringify(slim) }),
+    });
+    const out = JSON.parse(await runJudgeTool({ ...BASE, return_fields: undefined }, e1));
+    expect(out.abstained).toBe(2);
+    expect(out.matched + out.rejected + out.unknown).toBe(2);
+    expect(events.decision[0]?.rows_empty).toBe(2);
+    expect(requests.flatMap((r) => r.state.rows).map((r) => r.roles)).toEqual([
+      ROWS[0]?.roles,
+      ROWS[3]?.roles,
+    ]);
+    // columnar bulk: one tuple per match list, zipped by the header; an array-valued column
+    // reaches the judge whole, never nested one level deeper
+    requests.length = 0;
+    const cols = {
+      _bulk: "yes",
+      output: {
+        data: [[[["SDR @ Glean (2026-03 to now)"], ["BA 2019"]]], []],
+        data_columns: ["roles", "education"],
+      },
+    };
+    const { env: e2 } = env(l, {
+      callResult: () => ({ tool: "search", result: JSON.stringify(cols) }),
+    });
+    const out2 = JSON.parse(await runJudgeTool({ ...BASE, return_fields: undefined }, e2));
+    expect(out2.abstained).toBe(1);
+    expect(requests[0]?.state.rows[0]?.roles).toEqual(["SDR @ Glean (2026-03 to now)"]);
+    expect(out2.matched + out2.rejected + out2.unknown).toBe(1);
+  });
+
   test("a bad call id, a non-JSON result, a missing row list are named; an abstaining judge reports and never throws", async () => {
     const { env: e } = env(lane());
     expect(await runJudgeTool({ ...BASE, source: { call_id: "nope" } }, e)).toContain(

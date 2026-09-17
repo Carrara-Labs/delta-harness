@@ -235,9 +235,12 @@ export async function runJudgeTool(
       "data",
       "results",
     ];
+    // The operator's policy for the source tool knows the result's shape: its row paths, its
+    // column header and whether the producer declares a bulk wrapper. All three travel together.
     const resolved = resolveRows(parsed, {
       rows: paths,
       ...(policy?.columns ? { columns: policy.columns } : {}),
+      ...(policy?.bulk ? { bulk: policy.bulk } : {}),
     });
     if (!resolved)
       return `[tool error] judge: no row list found in the result of "${args.source.call_id}"`;
