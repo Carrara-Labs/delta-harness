@@ -398,6 +398,7 @@ Requester (when provided): {{request.city}}, {{request.country}} · IP {{request
  * registered first). Nothing is charged, nothing is sent. */
 export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Promise<number> {
   const {
+    getPath,
     outboundChars,
     parseJudgeFile,
     policyFor,
@@ -501,6 +502,13 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
       price_per_mtok: price,
     };
     out.threshold = policy.threshold ?? "none (shadow counts nothing)";
+    // A named field that no judged row carries is the silent failure mode of a policy written
+    // against the wrong tier: the judge would decide on less than the operator believes.
+    const unmatched = policy.row_fields.filter((f) =>
+      judged.every((r) => getPath(r, f) === undefined),
+    );
+    if (unmatched.length)
+      out.warning = `row_fields matching no row on this result (the judge would not see them): ${unmatched.join(", ")}`;
     out.first_request = buildRequest(policy, ask, judged.slice(0, policy.batch));
     print(out);
     return 0;

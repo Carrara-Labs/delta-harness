@@ -83,6 +83,23 @@ describe("delta judge test", () => {
     expect(Object.keys(o.first_request.questions)).toEqual(["fits__0", "fits__1"]);
     expect(o.first_request.questions.fits__1.instructions).toContain("`rows[1]`");
     expect(o.outbound.reserve_usd).toBeGreaterThan(0);
+    expect(o.warning).toBeUndefined();
+    const stale = join(dir, "stale.json");
+    writeFileSync(
+      stale,
+      JSON.stringify({
+        ...fixture,
+        judge: {
+          ...judge,
+          policies: { fits: { ...judge.policies.fits, row_fields: ["name", "roles", "title"] } },
+        },
+      }),
+    );
+    const w = JSON.parse(
+      (await run({ DELTA_JUDGE_KEY: "k", DELTA_JUDGE_EGRESS: "1" }, [stale])).out,
+    );
+    expect(w.warning).toContain("roles, title");
+    expect(w.warning).not.toContain("name");
   });
 
   test("scrubs a padded key everywhere it could surface, including a literal ask and errors", async () => {
