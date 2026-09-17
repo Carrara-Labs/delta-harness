@@ -379,9 +379,15 @@ describe("judge.json tool rails", () => {
     const rows = [
       { headline: "SDR at Glean", roles: Array.from({ length: 40 }, (_, i) => `role ${i}`) }, // clipped to 20: unknown
       { headline: "SDR at Glean" }, // roles absent on this tier: decidable on the headline
-      // the SDR evidence sits inside a roles array too big to fit whole: dropped, and the low
+      // roles fits (the judge scores this row LOW: its first role is "Recruiter") but the
+      // education array overflows the row cap and is dropped whole: lost evidence, so the low
       // score must NOT become a rejection (losing more evidence never enables a no)
-      { headline: "Product manager", roles: Array.from({ length: 50 }, () => "y".repeat(300)) },
+      {
+        headline: "Product manager",
+        roles: ["Recruiter", ...Array.from({ length: 19 }, () => "y".repeat(300))],
+        location: "l".repeat(1_500),
+        education: Array.from({ length: 20 }, () => "e".repeat(300)),
+      },
     ];
     const out = JSON.parse(
       await runJudgeTool(
@@ -389,8 +395,8 @@ describe("judge.json tool rails", () => {
           source: { rows },
           tool: "search",
           ask: "x",
-          judge_fields: ["headline", "roles", "education"],
-          questions: { q: { instructions: "Does `row` show any SDR experience?" } },
+          judge_fields: ["headline", "roles", "location", "education"],
+          questions: { is_sdr: { instructions: "Does `row` show any SDR experience?" } },
           return: "counts",
         },
         e,

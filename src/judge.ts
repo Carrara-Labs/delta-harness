@@ -145,8 +145,8 @@ export const JUDGE_DEFAULTS = { batch: 5, max_rows: 200 } as const;
 export const ASK_CHARS = 2_000;
 /** Per-row state cap. 12,000 so a rich profile row (a bulk page: experiences, education,
  * skills, each already bounded to 20 items) fits WHOLE; a row whose tail is dropped is
- * undecidable for an unnamed question, and that was every bulk row at 6,000. Five rows a
- * request keeps a request under 15k tokens. */
+ * undecidable for an unnamed question, and that was every bulk row at 6,000. Five rows of
+ * the largest kind make a request of about 21k tokens, inside the judge's 64k window. */
 export const ROW_CHARS = 12_000;
 const LEAF_CHARS = 1_000;
 const ITEM_CHARS = 300;
