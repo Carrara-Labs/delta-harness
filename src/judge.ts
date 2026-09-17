@@ -222,10 +222,11 @@ export function requireApplies(
 ): boolean {
   const r = policy.require;
   if (!r) return false;
-  const v = args[r.when.arg];
+  // Dot paths into the arguments (`endpoint`, `body.pageSize`), own properties only.
+  const v = getPath(args, r.when.arg);
   if (typeof v !== "string" || !r.when.matches.includes(v)) return false;
   if (r.unless) {
-    const n = args[r.unless.arg];
+    const n = getPath(args, r.unless.arg);
     if (typeof n === "number" && n <= r.unless.lte) return false;
   }
   return true;
@@ -491,8 +492,7 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     const w = r.when;
     if (
       !isObj(w) ||
-      typeof w.arg !== "string" ||
-      !isIdent(w.arg) ||
+      !isPath(w.arg) ||
       !Array.isArray(w.matches) ||
       !w.matches.length ||
       !w.matches.every((x) => typeof x === "string" && x.length > 0 && x.length <= 128)
@@ -501,13 +501,7 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     let unless: RequireRule["unless"];
     if (r.unless !== undefined) {
       const u = r.unless;
-      if (
-        !isObj(u) ||
-        typeof u.arg !== "string" ||
-        !isIdent(u.arg) ||
-        typeof u.lte !== "number" ||
-        !Number.isFinite(u.lte)
-      )
+      if (!isObj(u) || !isPath(u.arg) || typeof u.lte !== "number" || !Number.isFinite(u.lte))
         throw at("require.unless must be {arg: <name>, lte: <number>}");
       unless = { arg: u.arg, lte: u.lte };
     }

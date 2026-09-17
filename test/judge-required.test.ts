@@ -67,6 +67,23 @@ describe("require: the rule", () => {
     expect(requireApplies(p, { operation: "people-search", pageSize: 50 })).toBe(true);
     expect(requireApplies(p, { operation: "people-count" })).toBe(false);
     expect(requireApplies(p, {})).toBe(false);
+    // dot paths: the gateway's shape is {endpoint, body: {pageSize}}
+    const g = parseJudgeFile(
+      JSON.stringify(
+        FILE({
+          require: {
+            when: { arg: "endpoint", matches: ["people-search", "nlp-search/run"] },
+            unless: { arg: "body.pageSize", lte: 10 },
+            arg: "judge",
+            default: "fits",
+          },
+        }),
+      ),
+    ).policies[0]!;
+    expect(requireApplies(g, { endpoint: "people-search", body: { pageSize: 100 } })).toBe(true);
+    expect(requireApplies(g, { endpoint: "people-search", body: { pageSize: 10 } })).toBe(false);
+    expect(requireApplies(g, { endpoint: "people-search", body: {} })).toBe(true);
+    expect(requireApplies(g, { endpoint: "kitchen-sink/person", body: {} })).toBe(false);
     expect(() => parseJudgeFile(JSON.stringify(FILE({ mode: "shadow" })))).toThrow(
       "require needs mode tag",
     );
