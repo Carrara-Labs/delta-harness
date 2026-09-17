@@ -525,6 +525,56 @@ export function resolveThreadAsk(
  * object, when it already carries `_judge`, or when the decision judged nothing. */
 export const TAG_BLOCK_MAX = 8_000;
 
+/** Fields a projected row lacks for a question: absent, dropped by the row cap, empty, or
+ * clipped. Missing evidence is never a "no"; it makes the question undecidable for that row. */
+export function incompleteFields(proj: Record<string, unknown>, fields: string[]): string[] {
+  const clipped = new Set((proj[CLIPPED_KEY] as string[] | undefined) ?? []);
+  return fields.filter((f) => {
+    const key = safeKey(f);
+    if (!Object.hasOwn(proj, key)) return true;
+    const v = proj[key];
+    if (v === null || v === "" || (Array.isArray(v) && v.length === 0)) return true;
+    return clipped.has(f);
+  });
+}
+
+export type Verdict = { verdict: "match" | "reject" | "unknown"; missing: string[] };
+
+/** THE verdict rule, shared by the standalone tool, tag mode and the required-fetch path: a
+ * question depends on the fields it names; one that names none is decidable as soon as the row
+ * carries ANY judged field (a union field list spans tiers, and no tier carries all of it); a
+ * question whose evidence is incomplete on this row is undecided; `all` matches when every
+ * gated question is yes and none is undecided, rejects on any decided no; `any` matches on one
+ * yes, rejects only when every gated question is a decided no. Undecided = unknown, never a no. */
+export function classifyRow(
+  row: Record<string, unknown>,
+  scores: Record<string, number>,
+  judgeFields: readonly string[],
+  questions: Record<string, JudgeQuestion>,
+  gate: readonly string[],
+  mode: "all" | "any",
+  thresholdOf: (q: string) => number,
+): Verdict {
+  const incomplete = incompleteFields(projectRow(row, judgeFields), [...judgeFields]);
+  const nothing = incomplete.length === judgeFields.length; // the row carries no judged field
+  const deps = (q: string) => {
+    const named = namedFields(questions[q] as JudgeQuestion);
+    return named.length ? named : nothing ? [...judgeFields] : [];
+  };
+  const present = gate.filter((q) => deps(q).every((f) => !incomplete.includes(f)));
+  const undecided = gate.filter((q) => !present.includes(q));
+  const yes = (q: string) => (scores[q] ?? 0) >= thresholdOf(q);
+  let verdict: Verdict["verdict"];
+  if (mode === "all")
+    verdict = present.some((q) => !yes(q)) ? "reject" : undecided.length ? "unknown" : "match";
+  else verdict = present.some(yes) ? "match" : undecided.length ? "unknown" : "reject";
+  const missing =
+    verdict === "unknown"
+      ? [...new Set(undecided.flatMap((q) => deps(q).filter((f) => incomplete.includes(f))))]
+      : [];
+  return { verdict, missing };
+}
+
 export type TagOutcome = { text: string } | { reason: "nothing" | "shape" | "cap" };
 
 /** `maxChars` bounds the head (what a cap keeps); `maxTotal` bounds the whole tagged result:
@@ -550,17 +600,31 @@ export function tagResult(
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
     return { reason: "shape" };
   if (Object.hasOwn(parsed, "_judge")) return { reason: "shape" };
-  // The shadow rule, on full-precision scores: a row is rejected when it sits below EVERY
-  // thresholded question, matched otherwise; a row without a complete score set is unknown.
+  // The shared verdict rule on full-precision scores: the thresholded questions gate the row
+  // under `all`, evidence checked per question, so a row the judge could not read is unknown.
   const th = policy.threshold;
-  const keys = Object.keys(th);
+  const gate = Object.keys(th);
+  const rows = resolveRows(parsed, policy) ?? [];
   const matched: number[] = [];
   const rejected: number[] = [];
   const scored = new Set<number>();
   for (const [i, scores] of d.row_scores) {
     scored.add(i);
-    const below = keys.every((k) => (scores[k] ?? 1) < (th[k] ?? 0));
-    (below ? rejected : matched).push(i);
+    const row = rows[i];
+    const v = row
+      ? classifyRow(
+          row,
+          scores,
+          policy.row_fields,
+          policy.questions,
+          gate,
+          "all",
+          (q) => th[q] ?? 0,
+        )
+      : { verdict: "unknown" as const };
+    if (v.verdict === "match") matched.push(i);
+    else if (v.verdict === "reject") rejected.push(i);
+    else scored.delete(i);
   }
   const unknown: number[] = [];
   for (let i = 0; i < d.rows_in; i++) if (!scored.has(i)) unknown.push(i);

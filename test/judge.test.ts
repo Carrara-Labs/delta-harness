@@ -222,9 +222,16 @@ describe("state assembly", () => {
     expect(out!.startsWith(' {"_judge":')).toBe(true);
     expect(out!.slice(out!.indexOf('"output"'))).toBe(awkward.slice(awkward.indexOf('"output"')));
     const parsed = JSON.parse(out!);
-    expect(parsed._judge.matched).toEqual([0, 3]);
-    expect(parsed._judge.rejected).toEqual([1]);
-    expect(parsed._judge.unknown).toEqual([2]);
+    // these rows carry none of the judged fields: every scored row is unknown, never a no
+    expect(parsed._judge.matched).toEqual([]);
+    expect(parsed._judge.rejected).toEqual([]);
+    expect(parsed._judge.unknown).toEqual([0, 1, 2, 3]);
+    const withFields =
+      '{"output":{"data":[{"headline":"a"},{"headline":"b"},{"headline":"c"},{"location":"d"}]}}';
+    const pf = JSON.parse((tagResult(withFields, policy, d) as { text: string }).text)._judge;
+    expect(pf.matched).toEqual([0, 3]);
+    expect(pf.rejected).toEqual([1]);
+    expect(pf.unknown).toEqual([2]);
     expect(parsed._judge.threshold).toEqual({ fits: 0.3 });
     expect(parsed.output.next).toBe(12345678901234567000); // the number itself untouched in the text
     expect(out!).toContain("12345678901234567890");
@@ -248,24 +255,58 @@ describe("state assembly", () => {
       ] as [number, Record<string, number>][],
     };
     expect(
-      JSON.parse((tagResult('{"x":1}', policy, edge) as { text: string }).text)._judge,
+      JSON.parse(
+        (
+          tagResult(
+            '{"output":{"data":[{"headline":"a"},{"headline":"b"},{"headline":"c"}]}}',
+            policy,
+            edge,
+          ) as { text: string }
+        ).text,
+      )._judge,
     ).toMatchObject({
       matched: [1, 2],
       rejected: [0],
       unknown: [],
     });
-    const two = { ...policy, threshold: { fits: 0.3, senior: 0.5 } };
+    const two = {
+      ...policy,
+      threshold: { fits: 0.3, senior: 0.5 },
+      questions: { ...policy.questions, senior: { instructions: "Is `row` senior?" } },
+    };
     const multi = {
       ...edge,
       row_scores: [
         [0, { fits: 0.1, senior: 0.1 }],
         [1, { fits: 0.1, senior: 0.9 }],
-        [2, { fits: 0.9 }],
+        [2, { fits: 0.9, senior: 0.9 }],
       ] as [number, Record<string, number>][],
     };
-    const b = JSON.parse((tagResult('{"x":1}', two, multi) as { text: string }).text)._judge;
-    expect(b.rejected).toEqual([0]); // below EVERY threshold
-    expect(b.matched).toEqual([1, 2]); // one question above (a missing score is not a below)
+    const b = JSON.parse(
+      (
+        tagResult(
+          '{"output":{"data":[{"headline":"a"},{"headline":"b"},{"headline":"c"}]}}',
+          two,
+          multi,
+        ) as { text: string }
+      ).text,
+    )._judge;
+    expect(b.rejected).toEqual([0, 1]); // `all`: one decided no rejects
+    expect(b.matched).toEqual([2]);
+    // evidence: a row that carries none of the judged fields is unknown even with a score
+    const thin = '{"output":{"data":[{"headline":"PM"},{"other":1}]}}';
+    const ev = {
+      ...edge,
+      rows_in: 2,
+      rows_judged: 2,
+      row_scores: [
+        [0, { fits: 0.9 }],
+        [1, { fits: 0.9 }],
+      ] as [number, Record<string, number>][],
+    };
+    const eb = JSON.parse((tagResult(thin, policy, ev) as { text: string }).text)._judge;
+    expect(eb.matched).toEqual([0]);
+    expect(eb.unknown).toEqual([1]);
     // the block must survive a cap whole: too many rows for the bound, nothing is tagged
     const big = {
       ...d,

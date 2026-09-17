@@ -18,6 +18,7 @@
 
 import {
   CLIPPED_KEY,
+  classifyRow,
   type Decision,
   type JudgeLane,
   type JudgePolicy,
@@ -29,7 +30,6 @@ import {
   parseQuestions,
   projectRow,
   resolveRows,
-  safeKey,
   TRUNCATED_KEY,
 } from "./judge";
 import type { RecipeDefinition, RecipeStore } from "./judge-recipes";
@@ -180,16 +180,6 @@ export function validateFields(
 
 /** Fields that did NOT reach the judge whole for this row, read from the outbound projection:
  * absent, empty, dropped by the row cap, or clipped. */
-function incompleteFields(proj: Record<string, unknown>, fields: string[]): string[] {
-  const clipped = new Set((proj[CLIPPED_KEY] as string[] | undefined) ?? []);
-  return fields.filter((f) => {
-    const key = safeKey(f);
-    if (!own(proj, key)) return true; // absent, or dropped whole by the row cap (_truncated)
-    const v = proj[key];
-    if (v === null || v === "" || (Array.isArray(v) && v.length === 0)) return true;
-    return clipped.has(f);
-  });
-}
 
 /** Bound a returned row STRUCTURALLY: drop trailing fields until the JSON fits, never cut the
  * text (a mid-string cut is not JSON and would lose the whole result). */
@@ -398,16 +388,10 @@ export async function runJudgeTool(
   let matched = 0;
   let rejected = 0;
   const abstained = rows.length - d.rows_judged;
-  // A question depends on the fields it names; one that names none depends on every judged field.
-  const deps = (q: string) => {
-    const named = namedFields(args.questions[q] as JudgeQuestion);
-    return named.length ? named : args.judge_fields;
-  };
   for (let i = 0; i < rows.length; i++) {
     const s = byIndex.get(i);
     if (!s) continue; // abstained
     const row = rows[i] as Record<string, unknown>;
-    const incomplete = incompleteFields(projectRow(row, args.judge_fields), args.judge_fields);
     const scoreRec = {
       i,
       ref: "inline" in ref ? { inline: i } : { call_id: ref.call_id, index: i },
@@ -416,20 +400,17 @@ export async function runJudgeTool(
       ),
     };
     scoresOut.push(scoreRec);
-    const present = gate.filter((q) => deps(q).every((f) => !incomplete.includes(f)));
-    const undecided = gate.filter((q) => !present.includes(q));
-    const yes = (q: string) => (s[q] ?? 0) >= args.threshold;
-    let verdict: "match" | "reject" | "unknown";
-    if (mode === "all")
-      verdict = present.some((q) => !yes(q)) ? "reject" : undecided.length ? "unknown" : "match";
-    else verdict = present.some(yes) ? "match" : undecided.length ? "unknown" : "reject";
+    const { verdict, missing } = classifyRow(
+      row,
+      s,
+      args.judge_fields,
+      args.questions,
+      gate,
+      mode,
+      () => args.threshold,
+    );
     if (verdict === "unknown") {
-      unknownRows.push({
-        i,
-        missing: [
-          ...new Set(undecided.flatMap((q) => deps(q).filter((f) => incomplete.includes(f)))),
-        ],
-      });
+      unknownRows.push({ i, missing });
       continue;
     }
     if (verdict === "reject") {
