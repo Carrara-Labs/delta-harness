@@ -611,6 +611,12 @@ describe("JudgeLane.judge (shadow)", () => {
     );
     expect(plain.skipped).toBe("kind");
     expect(plain.rows_abstained).toBe(1);
+    // a row-less page (a count stage) declares nothing and stays "shape", not "kind"
+    const count = JSON.stringify({ output: { total: 12 } });
+    expect(
+      (await lane.judge(policy, { result: count, runInput: "QUESTION: q", callId: "c5" }, () => {}))
+        .skipped,
+    ).toBe("shape");
     const person = JSON.stringify({ _rows_kind: "person", output: { data: [{ headline: "PM" }] } });
     expect(
       (

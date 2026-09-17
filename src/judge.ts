@@ -1017,11 +1017,10 @@ export class JudgeLane {
         return { ...d, skipped: "shape" };
       }
       rows = resolveRows(parsed, policy);
-      // Not the kind this policy judges (or undeclared): nobody to judge, no request.
-      if (!kindMatches(policy, parsed)) {
-        const n = rows?.length ?? 0;
-        return { ...d, rows_in: n, rows_abstained: n, skipped: "kind" };
-      }
+      // Not the kind this policy judges (or undeclared): nobody to judge, no request. Checked
+      // once rows exist: a row-less page (a count stage) stays "shape", whatever it declares.
+      if (rows?.length && !kindMatches(policy, parsed))
+        return { ...d, rows_in: rows.length, rows_abstained: rows.length, skipped: "kind" };
     }
     if (!rows || !rows.length) return { ...d, skipped: "shape" };
     d.rows_in = rows.length;

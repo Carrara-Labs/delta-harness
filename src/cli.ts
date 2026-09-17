@@ -480,13 +480,13 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
     );
     out.ask = ask ?? "ABSTAIN (skipped: no_ask; the marker did not match, or the input was empty)";
     const result = load(fx.result, "result");
-    if (!kindMatches(policy, result)) {
+    const rows = resolveRows(result, policy);
+    if (rows?.length && !kindMatches(policy, result)) {
       const kind = getPath(result, policy.kind?.path ?? "");
       out.rows = `ABSTAIN (skipped: kind; the result declares ${JSON.stringify(kind ?? null)}, the policy judges "${policy.kind?.is}")`;
       print(out);
       return 0;
     }
-    const rows = resolveRows(result, policy);
     if (!ask || !rows) {
       out.rows = rows
         ? rows.length
