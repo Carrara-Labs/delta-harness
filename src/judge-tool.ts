@@ -32,6 +32,8 @@ import {
   safeKey,
   TRUNCATED_KEY,
 } from "./judge";
+import type { RecipeDefinition, RecipeStore } from "./judge-recipes";
+import { RECIPE_NAME, RECIPE_PURPOSE_MAX, recipeHash } from "./judge-recipes";
 import type { JudgeRail } from "./tools";
 
 const INLINE_MAX = 200;
@@ -64,6 +66,8 @@ export type JudgeToolEnv = {
    * its own metadata), or null. */
   callResult: (callId: string) => { tool: string; result: string } | null;
   rail: JudgeRail;
+  /** The recipe shelf of this workspace; absent = no shelf (recipe/save/list refuse). */
+  recipes?: RecipeStore;
   emitCall: (attrs: Record<string, unknown>) => void;
   emitDecision: (attrs: Record<string, unknown>) => void;
   signal?: AbortSignal;
@@ -200,16 +204,82 @@ export function boundData(data: Record<string, unknown>, max: number): Record<st
   return out;
 }
 
+const DEF_KEYS = [
+  "judge_fields",
+  "return_fields",
+  "questions",
+  "combine",
+  "threshold",
+  "return",
+] as const;
+
+/** `{list: true}`: the shelf as this run may use it; nothing else may ride along. */
+function listMode(raw: Record<string, unknown>, env: JudgeToolEnv): string {
+  const extra = Object.keys(raw).filter((k) => k !== "list");
+  if (extra.length)
+    return `[tool error] judge: {list: true} takes no other arguments (got ${extra.join(", ")})`;
+  if (!env.recipes) return "[tool error] judge: no recipe shelf in this context";
+  return JSON.stringify({ recipes: env.recipes.list() });
+}
+
 export async function runJudgeTool(
   raw: Record<string, unknown>,
   env: JudgeToolEnv,
 ): Promise<string> {
+  if (raw.list === true) return listMode(raw, env);
+  if (raw.list !== undefined) return "[tool error] judge: list must be true";
+  // A recipe is a base the explicit arguments replace field by field (wholesale per key: a
+  // question set is never deep-merged). What runs is revalidated like any inline call.
+  let recipe:
+    | { name: string; hash: string; status: "promoted" | "draft"; adapted: boolean }
+    | undefined;
+  let effective = raw;
+  if (raw.recipe !== undefined) {
+    if (typeof raw.recipe !== "string" || !RECIPE_NAME.test(raw.recipe))
+      return "[tool error] judge: recipe must be a recipe name";
+    if (!env.recipes) return "[tool error] judge: no recipe shelf in this context";
+    try {
+      const loaded = env.recipes.load(raw.recipe);
+      const { recipe: _r, ...rest } = raw;
+      const adapted = DEF_KEYS.some((k) => rest[k] !== undefined);
+      effective = { ...loaded.definition, ...rest };
+      recipe = { name: loaded.name, hash: loaded.hash, status: loaded.status, adapted };
+    } catch (e) {
+      return `[tool error] judge: ${e instanceof Error ? e.message : String(e)}`;
+    }
+  }
+  let save: { name: string; purpose: string; revise: boolean } | undefined;
+  if (raw.save !== undefined) {
+    const sv = raw.save;
+    if (!isObj(sv) || typeof sv.name !== "string" || !RECIPE_NAME.test(sv.name))
+      return `[tool error] judge: save must be {name, purpose, revise?} with a name matching ${RECIPE_NAME.source}`;
+    if (
+      typeof sv.purpose !== "string" ||
+      !sv.purpose.trim() ||
+      sv.purpose.length > RECIPE_PURPOSE_MAX
+    )
+      return `[tool error] judge: save.purpose must be a short line (at most ${RECIPE_PURPOSE_MAX} chars) saying what the recipe selects`;
+    if (sv.revise !== undefined && typeof sv.revise !== "boolean")
+      return "[tool error] judge: save.revise must be true or false";
+    if (!env.recipes) return "[tool error] judge: no recipe shelf in this context";
+    save = { name: sv.name, purpose: sv.purpose, revise: sv.revise === true };
+  }
+  const { save: _s, ...judgeRaw } = effective;
   let args: JudgeToolArgs;
   try {
-    args = parseJudgeToolArgs(raw, env.rails);
+    args = parseJudgeToolArgs(judgeRaw, env.rails);
   } catch (e) {
     return `[tool error] judge: ${e instanceof Error ? e.message : String(e)}`;
   }
+  const definition: RecipeDefinition = {
+    judge_fields: args.judge_fields,
+    ...(args.return_fields ? { return_fields: args.return_fields } : {}),
+    questions: args.questions,
+    ...(args.combine ? { combine: args.combine } : {}),
+    threshold: args.threshold,
+    return: args.return,
+  };
+  const effectiveHash = recipeHash(definition);
   // Resolve the source FIRST: the resolved tool decides which field list applies.
   let rows: Record<string, unknown>[];
   let ref: { call_id: string; tool: string } | { inline: true };
@@ -363,6 +433,15 @@ export async function runJudgeTool(
     tool: sourceTool ?? "inline",
     call_id: "inline" in ref ? "inline" : ref.call_id,
     origin: "tool",
+    ...(recipe
+      ? {
+          recipe: recipe.name,
+          recipe_hash: recipe.hash,
+          recipe_status: recipe.status,
+          recipe_adapted: recipe.adapted,
+        }
+      : {}),
+    effective_hash: effectiveHash,
     rows_in: rows.length + unprocessed,
     rows_judged: d.rows_judged,
     rows_abstained: abstained,
@@ -406,9 +485,33 @@ export async function runJudgeTool(
     cost_usd: Math.round(d.charged_usd * 1e6) / 1e6,
     model: d.model,
     calls: d.calls,
+    ...(recipe ? { recipe: { ...recipe, effective_hash: effectiveHash } } : {}),
   };
+  // A save follows a judgment that produced evidence: at least one decided row, not a run
+  // that abstained or came back all-unknown. Its failure never costs the judgment above.
+  if (save && env.recipes) {
+    if (d.skipped || matched + rejected === 0)
+      out.save = {
+        error:
+          "not saved: a recipe is saved from a run that decided at least one row (this one " +
+          (d.skipped ? `stopped early: ${d.skipped}` : "returned only unknown or abstained rows") +
+          ")",
+      };
+    else
+      try {
+        const { hash } = env.recipes.save(save.name, save.purpose, definition, save.revise);
+        out.save = {
+          name: save.name,
+          hash,
+          status: "draft",
+          coverage: { matched, rejected, unknown: unknownRows.length, abstained },
+        };
+      } catch (e) {
+        out.save = { error: `not saved: ${e instanceof Error ? e.message : String(e)}` };
+      }
+  }
   return JSON.stringify(out);
 }
 
 export const JUDGE_TOOL_DESCRIPTION =
-  "Screen many rows with a fast literal yes/no judge instead of reading them yourself: point at a tool call of this run (or inline rows), pick the fields it may read, write 1 to 8 one-property questions about `row` (or `row.<field>`, fields you listed), get back counts and the matches with a probability each. It cannot count or compare dates. Numbers only: you write the take.";
+  "Screen many rows with a fast literal yes/no judge instead of reading them yourself: point at a tool call of this run (or inline rows), pick the fields it may read, write 1 to 8 one-property questions about `row` (or `row.<field>`, fields you listed), get back counts and the matches with a probability each. It cannot count or compare dates. Missing evidence is unknown, never a no. Numbers only: you write the take. Shelf: {list: true} shows saved recipes; `recipe: name` starts from one (your other arguments replace its fields for this ask); `save: {name, purpose}` keeps a run that worked as a draft for later.";

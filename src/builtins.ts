@@ -146,6 +146,9 @@ function fileClass(workspace: string, abs: string): "self" | "operator" | "reser
   const rel = abs === workspace ? "" : abs.slice(workspace.length + 1);
   if (rel === SELF_FILE) return "self";
   if (FIXED_OPERATOR_FILES.has(rel)) return "operator";
+  // The judge recipe shelf: written only by the engine's save path (the loader boundary the
+  // draft-versus-promoted distinction depends on); readable, so the agent can review its own.
+  if (rel === "skills/judge" || rel.startsWith("skills/judge/")) return "operator";
   if (
     rel === ".env" ||
     rel.startsWith(".env.") ||
@@ -996,8 +999,21 @@ export function builtinTools(
           },
           threshold: { type: "number", description: "probability that counts as yes, default 0.5" },
           return: { type: "string", enum: ["matches", "scores", "counts"] },
+          recipe: { type: "string", description: "a saved recipe name to start from" },
+          save: {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              purpose: { type: "string", description: "one line: what it selects" },
+              revise: { type: "boolean", description: "replace your own earlier draft" },
+            },
+            required: ["name", "purpose"],
+          },
+          list: { type: "boolean", description: "true: show the shelf, nothing else" },
         },
-        required: ["source", "ask", "judge_fields", "questions"],
+        // Validated by mode in code: a judgment needs source/ask/judge_fields/questions (a
+        // recipe can supply the last two); {list: true} stands alone.
+        required: [],
       },
       idempotent: false, // paid egress with no provider-side dedupe: never silently re-fired on resume
       timeoutMs: 0, // bounded by the operator's deadline_ms rail, not the tool default

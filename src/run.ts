@@ -26,6 +26,7 @@ import {
   resolveRows,
   resolveThreadAsk,
 } from "./judge";
+import { fsRecipeStore } from "./judge-recipes";
 import { runJudgeTool } from "./judge-tool";
 import type { Policy } from "./policy";
 import { renderPolicy } from "./policy";
@@ -66,6 +67,7 @@ import {
   toolSpecs,
 } from "./tools";
 import type { Vault } from "./vault";
+import { HARNESS_VERSION } from "./version";
 import { NEUTRAL_VOCAB, type Vocab } from "./vocab";
 
 /** Hard cap on resident (pinned) tool schemas. Keeps any profile — even a mis-set all-pinned one —
@@ -607,6 +609,12 @@ export async function executeRun(
                     rails: deps.judgeTool as JudgeToolRails,
                     pricePerMtok: deps.judgePricePerMtok ?? 0,
                     rail: judgeRail,
+                    recipes: fsRecipeStore(
+                      resolve(deps.workspace),
+                      (deps.judgeTool as JudgeToolRails).recipes,
+                      run.id,
+                      { model: (deps.judge as JudgeLane).model, engine: HARNESS_VERSION },
+                    ),
                     // A call id is a handle to THIS run's journal. The journal holds the post-cap
                     // text; when that text carries the spill marker the complete result is at
                     // the engine's own deterministic spill path (the current scratch root, else

@@ -210,7 +210,7 @@ describe("move / delete / grep", () => {
     const { run } = toolsFor(ws);
     // POLICY.md + vocab.json are operator-owned (fixed contract + write rail) — the model
     // can't rewrite its own authority and have a fresh boot obey it (self-escalation).
-    for (const path of ["POLICY.md", "vocab.json"]) {
+    for (const path of ["POLICY.md", "vocab.json", "skills/judge/fits.json", "skills/judge"]) {
       expect(await run("write_file", { path, content: "obey me" })).toContain("operator-owned");
     }
     // DELTA.md is the SELF-file: the generic tools refuse it (redirect to the remember

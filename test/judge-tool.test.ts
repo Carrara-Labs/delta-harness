@@ -13,6 +13,8 @@ import { join } from "node:path";
 import { builtinTools } from "../src/builtins";
 import { loadConfig } from "../src/config";
 import { bindRow, JudgeLane, type JudgeResult, parseJudgeFile, projectRow } from "../src/judge";
+import type { RecipeDefinition, RecipeStore } from "../src/judge-recipes";
+import { recipeHash } from "../src/judge-recipes";
 import { parseJudgeToolArgs, runJudgeTool, validateFields } from "../src/judge-tool";
 import { Queue } from "../src/queue";
 import { registerSecretValue, resetSecretRegistry } from "../src/scrub";
@@ -284,6 +286,20 @@ describe("round 3 edges", () => {
 });
 
 describe("judge.json tool rails", () => {
+  test("recipes rails: defaults, strict keys, promoted hashes", () => {
+    expect(rails().recipes).toEqual({ drafts: "own", promoted: {} });
+    const withR = (recipes: unknown) =>
+      parseJudgeFile(JSON.stringify({ ...FILE, tool: { ...FILE.tool, recipes } })).tool?.recipes;
+    expect(withR({ drafts: "all", promoted: { fits: "a".repeat(64) } })).toEqual({
+      drafts: "all",
+      promoted: { fits: "a".repeat(64) },
+    });
+    expect(() => withR({ drafts: "some" })).toThrow("recipes.drafts");
+    expect(() => withR({ promoted: { fits: "nothex" } })).toThrow("sha256");
+    expect(() => withR({ promoted: { "Bad Name": "a".repeat(64) } })).toThrow("bad name");
+    expect(() => withR({ auto_promote: true })).toThrow("unknown key");
+  });
+
   test("parse with defaults; an enabled tool needs a fields list; bad numbers named", () => {
     const r = rails();
     expect(r.budget.max_questions).toBe(4);
@@ -598,6 +614,116 @@ describe("runJudgeTool", () => {
     expect(out2.abstained).toBe(1);
     expect(requests[0]?.state.rows[0]?.roles).toEqual(["SDR @ Glean (2026-03 to now)"]);
     expect(out2.matched + out2.rejected + out2.unknown).toBe(1);
+  });
+
+  test("the shelf: list stands alone, a recipe is a base the arguments replace, a save follows a decided run, unknown-only refuses", async () => {
+    const shelf = new Map<string, { def: RecipeDefinition; status: "promoted" | "draft" }>();
+    const store: RecipeStore = {
+      runId: "run-1",
+      load: (name) => {
+        const r = shelf.get(name);
+        if (!r) throw new Error(`no recipe named "${name}"`);
+        return {
+          name,
+          purpose: "p",
+          definition: r.def,
+          hash: recipeHash(r.def),
+          status: r.status,
+          author_run: "run-1",
+        };
+      },
+      save: (name, _purpose, def) => {
+        if (shelf.has(name)) throw new Error(`recipe "${name}" exists`);
+        shelf.set(name, { def, status: "draft" });
+        return { hash: recipeHash(def) };
+      },
+      list: () =>
+        [...shelf].map(([name, r]) => ({
+          name,
+          purpose: "p",
+          status: r.status,
+          usable: true,
+          own: true,
+        })),
+    };
+    const { env: e, events } = env(lane(), { recipes: store });
+    // list stands alone
+    expect(await runJudgeTool({ list: true, ask: "x" }, e)).toContain("takes no other arguments");
+    expect(JSON.parse(await runJudgeTool({ list: true }, e))).toEqual({ recipes: [] });
+    // a run that decided rows, then saved: the effective definition, not the raw arguments
+    const out = JSON.parse(
+      await runJudgeTool(
+        { ...BASE, save: { name: "sdr-2023", purpose: "US SDRs with a recent degree" } },
+        e,
+      ),
+    );
+    expect(out.matched + out.rejected).toBeGreaterThan(0);
+    expect(out.save.name).toBe("sdr-2023");
+    expect(out.save.coverage.matched).toBe(out.matched);
+    const saved = shelf.get("sdr-2023")?.def;
+    expect(saved?.judge_fields).toEqual(BASE.judge_fields);
+    expect(saved?.threshold).toBe(0.5);
+    expect(saved?.return).toBe("matches");
+    expect(JSON.parse(await runJudgeTool({ list: true }, e)).recipes[0]?.name).toBe("sdr-2023");
+    // reuse by name: only source and ask given; the decision carries the recipe and its hash
+    const again = JSON.parse(
+      await runJudgeTool({ source: { call_id: "call_7" }, ask: BASE.ask, recipe: "sdr-2023" }, e),
+    );
+    expect(again.matched).toBe(out.matched);
+    expect(again.recipe).toEqual({
+      name: "sdr-2023",
+      hash: out.save.hash,
+      status: "draft",
+      adapted: false,
+      effective_hash: out.save.hash,
+    });
+    const dec = events.decision.at(-1) as Record<string, unknown>;
+    expect(dec.recipe).toBe("sdr-2023");
+    expect(dec.recipe_adapted).toBe(false);
+    // adapted: the threshold replaces the recipe's, the effective hash differs, the base hash stays
+    const adapted = JSON.parse(
+      await runJudgeTool(
+        { source: { call_id: "call_7" }, ask: BASE.ask, recipe: "sdr-2023", threshold: 0.8 },
+        e,
+      ),
+    );
+    expect(adapted.recipe.adapted).toBe(true);
+    expect(adapted.recipe.hash).toBe(out.save.hash);
+    expect(adapted.recipe.effective_hash).not.toBe(out.save.hash);
+    // a recipe never widens the rails: a field the operator does not allow is refused at use
+    shelf.set("wide", {
+      def: {
+        ...saved!,
+        judge_fields: ["email"],
+        questions: { q: { instructions: "Does `row` fit?" } },
+        combine: undefined,
+      },
+      status: "promoted",
+    });
+    expect(
+      await runJudgeTool({ source: { call_id: "call_7" }, ask: "x", recipe: "wide" }, e),
+    ).toContain("not allowed by the operator");
+    expect(
+      await runJudgeTool({ source: { call_id: "call_7" }, ask: "x", recipe: "nope" }, e),
+    ).toContain("no recipe named");
+    expect(await runJudgeTool({ ...BASE, save: { name: "Bad" } }, e)).toContain("save must be");
+    // a save after a judge outage (every row abstained) is refused, the judgment still returned
+    const down = new JudgeLane({
+      policies: [],
+      client: async () => ({ ok: false, error: "boom", class: "request", latencyMs: 1 }),
+      pricePerMtok: 1,
+      model: "m",
+    });
+    const { env: e2 } = env(down, { recipes: store });
+    const o2 = JSON.parse(
+      await runJudgeTool({ ...BASE, save: { name: "never", purpose: "x" } }, e2),
+    );
+    expect(o2.abstained).toBe(4);
+    expect(o2.save.error).toContain("not saved");
+    expect(shelf.has("never")).toBe(false);
+    // no shelf in this context
+    const { env: e3 } = env(lane());
+    expect(await runJudgeTool({ list: true }, e3)).toContain("no recipe shelf");
   });
 
   test("a bad call id, a non-JSON result, a missing row list are named; an abstaining judge reports and never throws", async () => {

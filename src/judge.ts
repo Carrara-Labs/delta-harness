@@ -98,6 +98,9 @@ export type JudgeToolRails = {
   };
   /** Which source forms the tool accepts. */
   sources: { call_id: boolean; inline: boolean };
+  /** The recipe shelf policy: who may load a draft, and which name→hash pairs the operator
+   * promoted (a promoted file whose hash drifted fails closed). */
+  recipes: { drafts: "own" | "all" | "none"; promoted: Record<string, string> };
 };
 
 export type JudgeFile = { version: 1; policies: JudgePolicy[]; tool?: JudgeToolRails };
@@ -175,7 +178,13 @@ export function parseJudgeFile(raw: string | undefined): JudgeFile {
   return { version: 1, policies, ...(tool ? { tool } : {}) };
 }
 
-const TOOL_KEYS: ReadonlySet<string> = new Set(["enabled", "fields", "budget", "sources"]);
+const TOOL_KEYS: ReadonlySet<string> = new Set([
+  "enabled",
+  "fields",
+  "budget",
+  "sources",
+  "recipes",
+]);
 function parseToolRails(v: unknown): JudgeToolRails {
   const at = (msg: string) => new Error(`judge.json: tool: ${msg}`);
   if (!isObj(v)) throw at("must be an object");
@@ -215,11 +224,29 @@ function parseToolRails(v: unknown): JudgeToolRails {
     if (typeof x !== "boolean") throw at(`sources.${k} must be true or false`);
     return x;
   };
+  const rc = v.recipes === undefined ? {} : v.recipes;
+  if (!isObj(rc)) throw at("recipes must be an object");
+  for (const k of Object.keys(rc))
+    if (k !== "drafts" && k !== "promoted") throw at(`recipes: unknown key "${k}"`);
+  const drafts = rc.drafts ?? "own";
+  if (drafts !== "own" && drafts !== "all" && drafts !== "none")
+    throw at("recipes.drafts must be own, all or none");
+  const promoted: Record<string, string> = {};
+  if (rc.promoted !== undefined) {
+    if (!isObj(rc.promoted)) throw at("recipes.promoted must be an object of name: hash");
+    for (const [name, h] of Object.entries(rc.promoted)) {
+      if (!/^[a-z0-9][a-z0-9-]{1,48}$/.test(name)) throw at(`recipes.promoted: bad name "${name}"`);
+      if (typeof h !== "string" || !/^[0-9a-f]{64}$/.test(h))
+        throw at(`recipes.promoted.${name} must be a sha256 hex hash`);
+      promoted[name] = h;
+    }
+  }
   return {
     enabled: v.enabled,
     fields,
     budget,
     sources: { call_id: flag("call_id"), inline: flag("inline") },
+    recipes: { drafts, promoted },
   };
 }
 
@@ -903,6 +930,10 @@ export class JudgeLane {
   private failures = 0;
   private cooldownUntil = 0;
   private readonly cfg: JudgeLaneConfig;
+  /** The pinned judge model, stamped into recipes as provenance. */
+  get model(): string {
+    return this.cfg.model;
+  }
   constructor(cfg: JudgeLaneConfig) {
     this.cfg =
       Number.isFinite(cfg.pricePerMtok) && cfg.pricePerMtok >= 0
