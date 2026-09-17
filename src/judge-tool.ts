@@ -242,7 +242,13 @@ export function parsePerCallJudgment(
           `judge.questions: ${dup.join(", ")} already in the recipe; pick new ids, or replace: true to swap the set`,
         );
       overrides.questions = { ...baseQ, ...overrides.questions };
-      if (overrides.combine === undefined) delete base.combine; // all over the union
+      // Addition means every question gates: a caller combine could pick a subset and route
+      // around the recipe's question, so it is refused here (it belongs with replace: true).
+      if (overrides.combine !== undefined)
+        throw new Error(
+          "judge.combine is not accepted when adding questions to a recipe; use replace: true to define your own set and combine",
+        );
+      delete base.combine; // all over the union
     }
   }
   const merged: Record<string, unknown> = { ...base, ...overrides };

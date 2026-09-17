@@ -281,6 +281,15 @@ describe("require: the rule", () => {
     );
     expect(Object.keys(added.questions)).toEqual(["a", "b", "c"]);
     expect(added.combine).toBeUndefined(); // all over the union
+    // a caller combine cannot route around the recipe's question while adding (codex)
+    expect(() =>
+      parsePerCallJudgment(
+        { recipe: "two", questions: { c: { instructions: "C `row`?" } }, combine: { all: ["c"] } },
+        rails2,
+        "fetch",
+        author,
+      ),
+    ).toThrow("not accepted when adding");
     const replaced = parsePerCallJudgment(
       { recipe: "two", questions: { c: { instructions: "C `row`?" } }, replace: true },
       rails2,
