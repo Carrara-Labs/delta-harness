@@ -236,7 +236,7 @@ describe("require: the rule", () => {
 describe("require: the run loop", () => {
   const payload =
     '{"output":{"data":[{"headline":"PM","location":"Paris"},{"headline":"Eng","location":"Lyon"}]}}';
-  function fakeClient(score: (r: Record<string, unknown>) => number) {
+  function fakeClient(score: (r: Record<string, unknown>, q: string) => number) {
     const calls: { questions: Record<string, unknown> }[] = [];
     const client = async (
       state: unknown,
@@ -246,8 +246,8 @@ describe("require: the run loop", () => {
       const s = state as { rows: Record<string, unknown>[] };
       const answers: Record<string, unknown> = {};
       for (const id of Object.keys(questions)) {
-        const j = Number(id.split("__")[1]);
-        answers[id] = { type: "noul", noul: score(s.rows[j] ?? {}) };
+        const [qn, jj] = id.split("__");
+        answers[id] = { type: "noul", noul: score(s.rows[Number(jj)] ?? {}, qn ?? "") };
       }
       return { ok: true, answers, inputTokens: 100, model: "m", modelMatched: true, latencyMs: 1 };
     };
@@ -266,7 +266,7 @@ describe("require: the run loop", () => {
 
   async function run(
     callArgs: Record<string, unknown>,
-    score: (r: Record<string, unknown>) => number = (r) =>
+    score: (r: Record<string, unknown>, q: string) => number = (r) =>
       String(r.headline) === "PM" ? 0.9 : 0.1,
   ) {
     const ws = mkdtempSync(join(tmpdir(), "req-run-"));
@@ -364,12 +364,12 @@ describe("require: the run loop", () => {
           judge_fields: ["headline"],
         },
       },
-      () => 0.5,
+      (_r: Record<string, unknown>, q: string) => (q === "a" ? 0.9 : 0.1), // one yes, one no
     );
     expect(Object.keys(calls[0]?.questions ?? {}).sort()).toEqual(["a__0", "a__1", "b__0", "b__1"]);
     const block = JSON.parse(read)._judge;
     expect(block.combine).toEqual({ any: ["a", "b"] });
-    expect(block.matched).toEqual([0, 1]);
+    expect(block.matched).toEqual([0, 1]); // any: one yes is enough
   });
 
   test("adapted: the agent's questions replace the recipe's and are what the judge runs; an exempt small lookup passes untouched", async () => {
