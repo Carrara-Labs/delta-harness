@@ -210,12 +210,14 @@ if (process.argv[2] === "init") process.exit(await cliInit(process.argv.slice(3)
 if (process.argv[2] === "dev") process.exit(await cliDev(process.argv.slice(3), selfCmd()));
 if (process.argv[2] === "send") process.exit(await cliSend(process.argv.slice(3)));
 if (process.argv[2] === "watch") process.exit(await cliWatch(process.argv.slice(3)));
+// Standalone: a dry run must not depend on the daemon config loading (an unrelated malformed
+// variable would block the operator from seeing what the judge would send).
+if (process.argv[2] === "judge" && process.argv[3] === "test")
+  process.exit(await cliJudgeTest(process.argv.slice(4), process.env));
 
 const cfg = loadConfig();
 
 if (process.argv[2] === "bundle") process.exit(await cliBundle(process.argv.slice(3), cfg));
-if (process.argv[2] === "judge" && process.argv[3] === "test")
-  process.exit(await cliJudgeTest(process.argv.slice(4), process.env));
 
 if (process.argv[2] === "run") {
   // Oneshot: fresh in-memory state, one run, answer on stdout, exit code = status.

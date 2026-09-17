@@ -406,7 +406,7 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
     buildRequest,
     JUDGE_DEFAULTS,
   } = await import("./judge");
-  const { registerSecretValue } = await import("./scrub");
+  const { registerSecretValue, scrubText } = await import("./scrub");
   const path = argv[0];
   if (!path || argv.includes("--help")) {
     console.error(
@@ -422,8 +422,21 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
       throw new Error(`${what}: cannot read ${v}: ${e instanceof Error ? e.message : String(e)}`);
     }
   };
+  // Everything printed goes through the same scrub as a daemon event: keys, values, errors.
+  const scrubAll = (v: unknown): unknown =>
+    typeof v === "string"
+      ? scrubText(v)
+      : Array.isArray(v)
+        ? v.map(scrubAll)
+        : v && typeof v === "object"
+          ? Object.fromEntries(Object.entries(v).map(([k, x]) => [scrubText(k), scrubAll(x)]))
+          : v;
+  const print = (o: unknown) => console.log(JSON.stringify(scrubAll(o), null, 2));
+  // The daemon's normalization (config.ts): trimmed, whitespace-only = missing, none in safe mode.
+  const safeMode = env.DELTA_SAFE_MODE === "1";
+  const key = safeMode ? undefined : env.DELTA_JUDGE_KEY?.trim() || undefined;
   try {
-    if (env.DELTA_JUDGE_KEY) registerSecretValue("DELTA_JUDGE_KEY", env.DELTA_JUDGE_KEY);
+    if (key) registerSecretValue("DELTA_JUDGE_KEY", key);
     const fx = load(path, "fixture") as Record<string, unknown>;
     const rawJudge =
       fx.judge !== undefined
@@ -438,11 +451,12 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
     const price =
       Number(env.DELTA_JUDGE_PRICE_PER_MTOK) > 0 ? Number(env.DELTA_JUDGE_PRICE_PER_MTOK) : 0.042;
     const out: Record<string, unknown> = {
+      safe_mode: safeMode ? "ON (DELTA_SAFE_MODE=1: the lane would not exist)" : "off",
       egress:
         env.DELTA_JUDGE_EGRESS === "1"
           ? "authorized"
           : "OFF (DELTA_JUDGE_EGRESS is not 1: the lane would not exist)",
-      key: env.DELTA_JUDGE_KEY ? "set" : "MISSING (the lane would not exist)",
+      key: key ? "set" : "MISSING (the lane would not exist)",
       tool_section: file.tool
         ? { enabled: file.tool.enabled, fields: file.tool.fields, budget: file.tool.budget }
         : "absent (judge tool not registered)",
@@ -451,7 +465,7 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
     const policy = policyFor(file.policies, tool);
     if (!policy) {
       out.policy = `none for tool ${JSON.stringify(tool)}: nothing would be judged`;
-      console.log(JSON.stringify(out, null, 2));
+      print(out);
       return 0;
     }
     out.policy = policy.name;
@@ -468,7 +482,7 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
       out.rows = rows
         ? rows.length
         : "ABSTAIN (skipped: no rows at " + policy.rows.join(" | ") + ")";
-      console.log(JSON.stringify(out, null, 2));
+      print(out);
       return 0;
     }
     const capped = Math.max(0, rows.length - policy.max_rows);
@@ -488,10 +502,10 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
     };
     out.threshold = policy.threshold ?? "none (shadow counts nothing)";
     out.first_request = buildRequest(policy, ask, judged.slice(0, policy.batch));
-    console.log(JSON.stringify(out, null, 2));
+    print(out);
     return 0;
   } catch (e) {
-    console.error(`judge test: ${e instanceof Error ? e.message : String(e)}`);
+    console.error(scrubText(`judge test: ${e instanceof Error ? e.message : String(e)}`));
     return 1;
   }
 }

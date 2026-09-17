@@ -85,8 +85,50 @@ describe("delta judge test", () => {
     expect(o.outbound.reserve_usd).toBeGreaterThan(0);
   });
 
+  test("scrubs a padded key everywhere it could surface, including a literal ask and errors", async () => {
+    const lit = join(dir, "lit.json");
+    const k = "sk-abcdefghijklmnopqrstuvwxyz0123456789";
+    writeFileSync(
+      lit,
+      JSON.stringify({
+        ...fixture,
+        tool: `read_${k}`,
+        judge: {
+          ...judge,
+          policies: {
+            fits: { ...judge.policies.fits, tool: `read_${k}`, ask: { literal: `find ${k} now` } },
+          },
+        },
+      }),
+    );
+    const r = await run({ DELTA_JUDGE_KEY: `  ${k}\n`, DELTA_JUDGE_EGRESS: "1" }, [lit]);
+    expect(r.code).toBe(0);
+    expect(r.out).not.toContain(k);
+    expect(JSON.parse(r.out).key).toBe("set");
+    const bad = await run({ DELTA_JUDGE_KEY: k }, [join(dir, `missing-${k}.json`)]);
+    expect(bad.code).toBe(1);
+    expect(bad.err).not.toContain(k);
+  });
+
+  test("runs without the daemon config and reports safe mode", async () => {
+    const r0 = await run({
+      MODEL_HEADERS: "{not json",
+      DELTA_JUDGE_KEY: "x",
+      DELTA_JUDGE_EGRESS: "1",
+    });
+    expect(r0.code).toBe(0);
+    const s = await run({
+      DELTA_SAFE_MODE: "1",
+      DELTA_JUDGE_KEY: "sk-abcdefghijklmnopqrstuvwxyz0123456789",
+      DELTA_JUDGE_EGRESS: "1",
+    });
+    const so = JSON.parse(s.out);
+    expect(so.safe_mode).toContain("ON");
+    expect(so.key).toContain("MISSING");
+  });
+
   test("says when the lane would not exist and when nothing matches", async () => {
-    const r = await run({ DELTA_JUDGE_KEY: "", DELTA_JUDGE_EGRESS: "" });
+    const r = await run({ DELTA_JUDGE_KEY: "   ", DELTA_JUDGE_EGRESS: "" });
     const o = JSON.parse(r.out);
     expect(o.key).toContain("MISSING");
     expect(o.egress).toContain("OFF");
