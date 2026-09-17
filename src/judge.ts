@@ -462,7 +462,9 @@ export function resolveThreadAsk(
     .filter((p): p is string => p !== undefined);
   if (!earlier.length) return current;
   // The current ask always fits; history is trimmed oldest-first to what the cap leaves.
-  const tail = `\nNow the user asks: ${current}`;
+  // The latest ask is the one to judge against: earlier asks add context (what "the same, but
+  // in London" continues), and a constraint the latest ask relaxes or widens no longer binds.
+  const tail = `\nNow the user asks: ${current}\nJudge against the latest ask; earlier asks only add context, and any constraint the latest ask relaxes or widens no longer applies.`;
   const head = "Earlier in this conversation the user asked, in order:\n";
   let lines = earlier.map((p, i) => `${i + 1}. ${p}`);
   while (lines.length && head.length + lines.join("\n").length + tail.length > THREAD_ASK_CHARS)

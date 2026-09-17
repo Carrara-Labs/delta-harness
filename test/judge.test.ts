@@ -259,7 +259,7 @@ describe("state assembly", () => {
       prior,
     );
     expect(out).toBe(
-      "Earlier in this conversation the user asked, in order:\n1. Narrow to SF or NY\nNow the user asks: remove anyone who moved in the last 6 months",
+      "Earlier in this conversation the user asked, in order:\n1. Narrow to SF or NY\nNow the user asks: remove anyone who moved in the last 6 months\nJudge against the latest ask; earlier asks only add context, and any constraint the latest ask relaxes or widens no longer applies.",
     );
     expect(resolveThreadAsk({ ...a, thread: 0 }, "QUESTION: x", prior)).toBe("x");
     // an earlier card WITHOUT the end marker is skipped, never sent to the end of its text
