@@ -24,6 +24,8 @@ import { Events } from "./events";
 import { Exporter } from "./exporter";
 import { sweepTrash } from "./files";
 import { JudgeLane, makeJudgeClient, withRequiredJudge } from "./judge";
+import { fsRecipeStore } from "./judge-recipes";
+import { validateRequiredDefaults } from "./judge-tool";
 import { acquireLease, releaseLease, renewLease } from "./lease";
 import { LocalSkillsAdapter } from "./local-skills";
 import { McpRegistry } from "./mcp";
@@ -402,6 +404,17 @@ if (!cfg.safeMode) {
   };
   for (const [n, def] of [...deps.tools]) deps.tools.set(n, requireJudge(def));
   mcp = new McpRegistry(deps.tools, deps.vault ?? null, requireJudge);
+  // Every require rule's default must be usable before the requirement is advertised: on the
+  // shelf, matching its pin, valid for the policy's tool. A bad default is a boot error.
+  if (deps.judge && deps.judgeTool && deps.judge.policies.some((p) => p.require))
+    validateRequiredDefaults(
+      deps.judge.policies,
+      deps.judgeTool,
+      fsRecipeStore(resolve(deps.workspace), deps.judgeTool.recipes, "boot", {
+        model: deps.judge.model,
+        engine: HARNESS_VERSION,
+      }),
+    );
   for (const server of cfg.mcpServers) {
     const r = await mcp.add(server);
     console.log(

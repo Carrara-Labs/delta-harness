@@ -10,7 +10,7 @@ import {
   withRequiredJudge,
 } from "../src/judge";
 import { fsRecipeStore, recipeHash } from "../src/judge-recipes";
-import { parsePerCallJudgment } from "../src/judge-tool";
+import { parsePerCallJudgment, validateRequiredDefaults } from "../src/judge-tool";
 import { Queue } from "../src/queue";
 import type { ToolDef } from "../src/tools";
 import { makeDeps, textResult, toolCallResult } from "./helpers";
@@ -181,6 +181,55 @@ describe("require: the rule", () => {
     );
     expect(own.recipe).toBeUndefined();
     expect(own.judge_fields).toEqual(["headline", "location", "roles"]); // the allowlist fills the fields
+    // adapted is semantic: passing the recipe's own threshold changes nothing
+    expect(
+      parsePerCallJudgment({ recipe: "fits", threshold: 0.3 }, rails, "fetch", other).recipe
+        ?.adapted,
+    ).toBe(false);
+    // a replaced question set drops the recipe's combine; a caller's combine rides through
+    author.save(
+      "two",
+      "p",
+      {
+        ...DEF,
+        questions: { a: { instructions: "A `row`?" }, b: { instructions: "B `row`?" } },
+        combine: { all: ["a", "b"] },
+      },
+      false,
+    );
+    const rails2 = { ...rails, recipes: { ...rails.recipes, drafts: "all" as const } };
+    const replaced = parsePerCallJudgment(
+      { recipe: "two", questions: { c: { instructions: "C `row`?" } } },
+      rails2,
+      "fetch",
+      author,
+    );
+    expect(replaced.combine).toBeUndefined();
+    const anyOf = parsePerCallJudgment(
+      { recipe: "two", combine: { any: ["a", "b"] } },
+      rails2,
+      "fetch",
+      author,
+    );
+    expect(anyOf.combine).toEqual({ any: ["a", "b"] });
+    // boot validation: the default must be on the shelf, pinned, and valid for the tool
+    validateRequiredDefaults(parseJudgeFile(JSON.stringify(FILE())).policies, rails, other);
+    const empty = fsRecipeStore(mkdtempSync(join(tmpdir(), "req-empty-")), rails.recipes, "boot", {
+      model: "m",
+      engine: "e",
+    });
+    expect(() =>
+      validateRequiredDefaults(parseJudgeFile(JSON.stringify(FILE())).policies, rails, empty),
+    ).toThrow('require.default "fits" is not usable');
+    const drifted = { ...rails, recipes: { ...rails.recipes, promoted: { fits: "0".repeat(64) } } };
+    const driftedStore = fsRecipeStore(ws, drifted.recipes, "boot", { model: "m", engine: "e" });
+    expect(() =>
+      validateRequiredDefaults(
+        parseJudgeFile(JSON.stringify(FILE())).policies,
+        drifted,
+        driftedStore,
+      ),
+    ).toThrow("not usable");
   });
 });
 
@@ -217,7 +266,8 @@ describe("require: the run loop", () => {
 
   async function run(
     callArgs: Record<string, unknown>,
-    score = (r: Record<string, unknown>) => (String(r.headline) === "PM" ? 0.9 : 0.1),
+    score: (r: Record<string, unknown>) => number = (r) =>
+      String(r.headline) === "PM" ? 0.9 : 0.1,
   ) {
     const ws = mkdtempSync(join(tmpdir(), "req-run-"));
     fsRecipeStore(ws, { drafts: "own", promoted: {} }, "bundle", {
@@ -251,7 +301,14 @@ describe("require: the run loop", () => {
         .query("SELECT data FROM events WHERE run_id = ? AND type = 'judge.decision' ORDER BY id")
         .all(done.id) as { data: string }[]
     ).map((r) => JSON.parse(r.data));
-    return { done, seen, read, journal, decisions, calls };
+    const order = (
+      deps.db
+        .query(
+          "SELECT type FROM events WHERE run_id = ? AND type IN ('judge.require','tool.call','judge.call','judge.decision','tool.result') ORDER BY id",
+        )
+        .all(done.id) as { type: string }[]
+    ).map((r) => r.type);
+    return { done, seen, read, journal, decisions, calls, order };
   }
 
   test("a qualifying fetch without a judge is refused before anything runs; the intent stays in the journal", async () => {
@@ -291,6 +348,28 @@ describe("require: the run loop", () => {
     });
     expect(JSON.parse(decisions[0].effective_definition)).toEqual(DEF);
     expect(calls[0]?.questions.fits__0).toBeDefined();
+  });
+
+  test("the resolved judgment is on record before the fetch; a caller's any-combine decides", async () => {
+    const { order } = await run({ operation: "people-search", judge: { recipe: "fits" } });
+    expect(order.indexOf("judge.require")).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("judge.require")).toBeLessThan(order.indexOf("judge.call"));
+    expect(order.indexOf("judge.call")).toBeLessThan(order.indexOf("tool.result"));
+    const { read, calls } = await run(
+      {
+        operation: "people-search",
+        judge: {
+          questions: { a: { instructions: "A `row`?" }, b: { instructions: "B `row`?" } },
+          combine: { any: ["a", "b"] },
+          judge_fields: ["headline"],
+        },
+      },
+      () => 0.5,
+    );
+    expect(Object.keys(calls[0]?.questions ?? {}).sort()).toEqual(["a__0", "a__1", "b__0", "b__1"]);
+    const block = JSON.parse(read)._judge;
+    expect(block.combine).toEqual({ any: ["a", "b"] });
+    expect(block.matched).toEqual([0, 1]);
   });
 
   test("adapted: the agent's questions replace the recipe's and are what the judge runs; an exempt small lookup passes untouched", async () => {

@@ -178,6 +178,7 @@ export type PerCallJudgment = {
   judge_fields: string[];
   questions: Record<string, JudgeQuestion>;
   threshold: number;
+  combine?: { all?: string[]; any?: string[] };
   recipe?: { name: string; hash: string; status: "promoted" | "draft"; adapted: boolean };
   effective_hash: string;
   definition: RecipeDefinition;
@@ -217,16 +218,13 @@ export function parsePerCallJudgment(
       );
     for (const k of DEF_KEYS)
       if (loaded.definition[k] !== undefined) base[k] = loaded.definition[k];
-    recipe = {
-      name: loaded.name,
-      hash: loaded.hash,
-      status: loaded.status,
-      adapted: DEF_KEYS.some((k) => raw[k] !== undefined),
-    };
+    recipe = { name: loaded.name, hash: loaded.hash, status: loaded.status, adapted: false };
   } else if (raw.questions === undefined) {
     throw new Error("the judge needs a recipe name, or questions");
   }
   const { recipe: _r, ...overrides } = raw;
+  // A replaced question set drops the recipe's combine (its ids name the old questions).
+  if (overrides.questions !== undefined && overrides.combine === undefined) delete base.combine;
   const merged: Record<string, unknown> = { ...base, ...overrides };
   // As on the one-liner: fields absent means everything the operator allows for this tool.
   if (merged.judge_fields === undefined) {
@@ -244,14 +242,38 @@ export function parsePerCallJudgment(
     threshold: j.threshold,
     return: j.return,
   };
+  const effective_hash = recipeHash(definition);
+  // Adapted means the judgment DIFFERS from the recipe, not that a key was passed.
+  if (recipe) recipe.adapted = effective_hash !== recipe.hash;
   return {
     judge_fields: j.judge_fields,
     questions: j.questions,
     threshold: j.threshold,
+    ...(j.combine ? { combine: j.combine } : {}),
     ...(recipe ? { recipe } : {}),
-    effective_hash: recipeHash(definition),
+    effective_hash,
     definition,
   };
+}
+
+/** Boot check for every `require` rule: the default recipe must exist on the shelf, match its
+ * pin, and validate for the policy's tool exactly as a call would use it. Throws the reason. */
+export function validateRequiredDefaults(
+  policies: readonly JudgePolicy[],
+  rails: JudgeToolRails,
+  store: RecipeStore,
+): void {
+  for (const p of policies) {
+    if (!p.require) continue;
+    try {
+      const j = parsePerCallJudgment({ recipe: p.require.default }, rails, p.tool, store);
+      if (j.recipe?.status !== "promoted") throw new Error("not promoted");
+    } catch (e) {
+      throw new Error(
+        `judge.json: policies.${p.name}: require.default "${p.require.default}" is not usable on ${p.tool}: ${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+  }
 }
 
 /** Both field lists against the operator's list for the RESOLVED source tool (`*` = default). */

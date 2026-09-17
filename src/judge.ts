@@ -87,6 +87,9 @@ export type JudgePolicy = {
    * recipe, or one adapted for this ask) or it is refused before anything is fetched; the
    * judgment then tags the result. Only with mode `tag`. */
   require?: RequireRule;
+  /** Set only on the per-call policy of a required fetch: which questions gate the verdict and
+   * how (the recipe's or the caller's `combine`); absent = every thresholded question, `all`. */
+  combine?: { all?: string[]; any?: string[] };
   ask: JudgeAsk;
   questions: Record<string, JudgeQuestion>;
   /** `shadow`: score and record, the result untouched. `tag`: the same judgment, and its verdict
@@ -741,7 +744,9 @@ export function tagResult(
   // The shared verdict rule on full-precision scores: the thresholded questions gate the row
   // under `all`, evidence checked per question, so a row the judge could not read is unknown.
   const th = policy.threshold;
-  const gate = Object.keys(th);
+  const combine = policy.combine;
+  const mode: "all" | "any" = combine?.any ? "any" : "all";
+  const gate = combine?.any ?? combine?.all ?? Object.keys(th);
   const rows = resolveRows(parsed, policy) ?? [];
   const matched: number[] = [];
   const rejected: number[] = [];
@@ -750,15 +755,7 @@ export function tagResult(
     scored.add(i);
     const row = rows[i];
     const v = row
-      ? classifyRow(
-          row,
-          scores,
-          policy.row_fields,
-          policy.questions,
-          gate,
-          "all",
-          (q) => th[q] ?? 0,
-        )
+      ? classifyRow(row, scores, policy.row_fields, policy.questions, gate, mode, (q) => th[q] ?? 0)
       : { verdict: "unknown" as const };
     if (v.verdict === "match") matched.push(i);
     else if (v.verdict === "reject") rejected.push(i);
@@ -770,6 +767,7 @@ export function tagResult(
     mode: "tag",
     policy: policy.name,
     threshold: th,
+    ...(combine ? { combine } : {}),
     rows: d.rows_in,
     matched,
     rejected,

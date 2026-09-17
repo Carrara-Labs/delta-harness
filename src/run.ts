@@ -1907,6 +1907,7 @@ async function execCall(
         skipped: "budget",
         rows_in: 0,
         ...(judgePolicy.mode === "tag" ? { tagged: false } : {}),
+        ...(perCall ? { origin: "require", effective_hash: perCall.effective_hash } : {}),
       });
       return undefined;
     }
@@ -1919,6 +1920,7 @@ async function execCall(
           priorInputs,
           callId: call.id,
           ...(ctx.signal ? { signal: ctx.signal } : {}),
+          ...(perCall && deps.judgeTool ? { deadlineMs: deps.judgeTool.budget.deadline_ms } : {}),
         },
         (attrs) => events.emit("judge.call", spine, attrs),
       );
@@ -1934,6 +1936,7 @@ async function execCall(
         skipped: "error",
         "error.message": String(e).slice(0, 200),
         ...(judgePolicy.mode === "tag" ? { tagged: false } : {}),
+        ...(perCall ? { origin: "require", effective_hash: perCall.effective_hash } : {}),
       });
       return undefined;
     }
@@ -2012,7 +2015,27 @@ async function execCall(
           row_fields: perCall.judge_fields,
           questions: perCall.questions,
           threshold: Object.fromEntries(Object.keys(perCall.questions).map((q) => [q, th])),
+          ...(perCall.combine ? { combine: perCall.combine } : {}),
+          // The tool rails bound a required judgment like any agent judgment.
+          max_rows: Math.min(basePolicy.max_rows, deps.judgeTool.budget.max_rows_per_call),
         };
+        // The resolved judgment is on record BEFORE the fetch: a pending call recovers it from
+        // the event log, and a budget or judge failure later still shows what was decided.
+        events.emit("judge.require", spine, {
+          policy: basePolicy.name,
+          tool: name,
+          call_id: call.id,
+          effective_hash: perCall.effective_hash,
+          effective_definition: JSON.stringify(perCall.definition),
+          ...(perCall.recipe
+            ? {
+                recipe: perCall.recipe.name,
+                recipe_hash: perCall.recipe.hash,
+                recipe_status: perCall.recipe.status,
+                recipe_adapted: perCall.recipe.adapted,
+              }
+            : {}),
+        });
       }
       if (toolMs > 0) {
         // Compose the caller's cancel with a fresh timeout controller; the timer is cleared the
