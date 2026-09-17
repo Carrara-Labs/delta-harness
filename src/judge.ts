@@ -523,8 +523,15 @@ export function resolveThreadAsk(
  * the result survives (key order, number spelling, escapes), the rows stay where they were, and
  * the block names rows by index only. Refused (undefined) when the result is not one JSON
  * object, when it already carries `_judge`, or when the decision judged nothing. */
-export function tagResult(result: string, policy: JudgePolicy, d: Decision): string | undefined {
-  if (d.rows_judged === 0 || d.rows_in === 0) return undefined;
+export const TAG_BLOCK_MAX = 8_000;
+
+export function tagResult(
+  result: string,
+  policy: JudgePolicy,
+  d: Decision,
+  maxChars = TAG_BLOCK_MAX,
+): string | undefined {
+  if (d.rows_judged === 0 || d.rows_in === 0 || !policy.threshold) return undefined;
   const open = result.indexOf("{");
   if (open < 0 || result.slice(0, open).trim() !== "" || !result.trimEnd().endsWith("}"))
     return undefined;
@@ -536,28 +543,33 @@ export function tagResult(result: string, policy: JudgePolicy, d: Decision): str
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
   if (Object.hasOwn(parsed, "_judge")) return undefined;
-  const key = policy.threshold ? Object.keys(policy.threshold)[0] : undefined;
-  const th = key ? (policy.threshold?.[key] ?? 0) : 0;
+  // The shadow rule, on full-precision scores: a row is rejected when it sits below EVERY
+  // thresholded question, matched otherwise; a row without a complete score set is unknown.
+  const th = policy.threshold;
+  const keys = Object.keys(th);
   const matched: number[] = [];
   const rejected: number[] = [];
   const scored = new Set<number>();
-  for (const [i, p] of d.scores) {
+  for (const [i, scores] of d.row_scores) {
     scored.add(i);
-    (p >= th ? matched : rejected).push(i);
+    const below = keys.every((k) => (scores[k] ?? 1) < (th[k] ?? 0));
+    (below ? rejected : matched).push(i);
   }
   const unknown: number[] = [];
   for (let i = 0; i < d.rows_in; i++) if (!scored.has(i)) unknown.push(i);
   const block = {
     mode: "tag",
     policy: policy.name,
-    question: key,
     threshold: th,
     rows: d.rows_in,
     matched,
     rejected,
     unknown,
-    note: "Verdict per row index (0-based) of the row list in this result, from a literal judge reading the row against the ask: matched = probably fits, rejected = probably not, unknown = not judged (missing evidence, capped, or a judge error). The rows are untouched below. Read the matched rows; read an unknown row yourself; rejected rows stay available.",
+    note: "Verdict per row index (0-based) of the row list in this result, from a literal judge reading the row against the ask: matched = probably fits, rejected = probably not (below every threshold), unknown = not judged (missing evidence, capped, or a judge error). The rows are untouched below. Read the matched rows; read an unknown row yourself; rejected rows stay available.",
   };
+  // The block must survive the result cap whole (it sits at the head, the cap keeps a head):
+  // a page too large to tag within the bound is left untouched rather than tagged in part.
+  if (JSON.stringify(block).length + 12 > maxChars) return undefined;
   const rest = result.slice(open + 1);
   const empty = rest.trim() === "}";
   return `${result.slice(0, open + 1)}"_judge":${JSON.stringify(block)}${empty ? "" : ","}${rest}`;

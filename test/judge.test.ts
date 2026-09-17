@@ -206,11 +206,11 @@ describe("state assembly", () => {
       ...decisionStub(policy),
       rows_in: 4,
       rows_judged: 3,
-      scores: [
-        [0, 0.9],
-        [1, 0.2],
-        [3, 0.5],
-      ] as [number, number][],
+      row_scores: [
+        [0, { fits: 0.9 }],
+        [1, { fits: 0.2 }],
+        [3, { fits: 0.5 }],
+      ] as [number, Record<string, number>][],
     };
     const awkward =
       ' {"output": {"data": [{"a":1e2,"b":"\\u00e9"},{"9":1}], "next": 12345678901234567890}} ';
@@ -224,7 +224,7 @@ describe("state assembly", () => {
     expect(parsed._judge.matched).toEqual([0, 3]);
     expect(parsed._judge.rejected).toEqual([1]);
     expect(parsed._judge.unknown).toEqual([2]);
-    expect(parsed._judge.threshold).toBe(0.3);
+    expect(parsed._judge.threshold).toEqual({ fits: 0.3 });
     expect(parsed.output.next).toBe(12345678901234567000); // the number itself untouched in the text
     expect(out!).toContain("12345678901234567890");
     expect(cut).toBeGreaterThan(0);
@@ -236,6 +236,43 @@ describe("state assembly", () => {
     expect(tagResult('{"_judge":1,"x":2}', policy, d)).toBeUndefined();
     expect(tagResult("{not json", policy, d)).toBeUndefined();
     expect(tagResult('{"x":1}', policy, { ...d, rows_judged: 0 })).toBeUndefined();
+    // full precision at the edge, and the shadow rule across several thresholds
+    const edge = {
+      ...d,
+      rows_in: 3,
+      rows_judged: 3,
+      row_scores: [
+        [0, { fits: 0.2996 }],
+        [1, { fits: 0.3 }],
+        [2, { fits: 0.31 }],
+      ] as [number, Record<string, number>][],
+    };
+    expect(JSON.parse(tagResult('{"x":1}', policy, edge)!)._judge).toMatchObject({
+      matched: [1, 2],
+      rejected: [0],
+      unknown: [],
+    });
+    const two = { ...policy, threshold: { fits: 0.3, senior: 0.5 } };
+    const multi = {
+      ...edge,
+      row_scores: [
+        [0, { fits: 0.1, senior: 0.1 }],
+        [1, { fits: 0.1, senior: 0.9 }],
+        [2, { fits: 0.9 }],
+      ] as [number, Record<string, number>][],
+    };
+    const b = JSON.parse(tagResult('{"x":1}', two, multi)!)._judge;
+    expect(b.rejected).toEqual([0]); // below EVERY threshold
+    expect(b.matched).toEqual([1, 2]); // one question above (a missing score is not a below)
+    // the block must survive a cap whole: too many rows for the bound, nothing is tagged
+    const big = {
+      ...d,
+      rows_in: 5000,
+      rows_judged: 1,
+      row_scores: [[0, { fits: 0.9 }]] as [number, Record<string, number>][],
+    };
+    expect(tagResult('{"x":1}', policy, big)).toBeUndefined();
+    expect(tagResult('{"x":1}', policy, big, 100_000)).toBeDefined();
   });
 
   test("getPath walks own properties and indices only", () => {

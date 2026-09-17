@@ -26,6 +26,7 @@ import {
   outboundChars,
   resolveRows,
   resolveThreadAsk,
+  TAG_BLOCK_MAX,
   tagResult,
 } from "./judge";
 import { fsRecipeStore } from "./judge-recipes";
@@ -1898,6 +1899,7 @@ async function execCall(
         call_id: call.id,
         skipped: "budget",
         rows_in: 0,
+        ...(judgePolicy.mode === "tag" ? { tagged: false } : {}),
       });
       return undefined;
     }
@@ -1924,6 +1926,7 @@ async function execCall(
         call_id: call.id,
         skipped: "error",
         "error.message": String(e).slice(0, 200),
+        ...(judgePolicy.mode === "tag" ? { tagged: false } : {}),
       });
       return undefined;
     }
@@ -2038,7 +2041,14 @@ async function execCall(
     if (judgePolicy?.mode === "tag") {
       const decision = await runJudge();
       if (decision) {
-        const tagged = tagResult(result, judgePolicy, decision);
+        // The block must fit inside what a cap keeps at the head (capAndSpill keeps 60% of the
+        // cap there), whole or not at all.
+        const tagged = tagResult(
+          result,
+          judgePolicy,
+          decision,
+          Math.min(TAG_BLOCK_MAX, Math.floor((deps.toolResultCap ?? 20_000) * 0.6)),
+        );
         if (tagged !== undefined) result = tagged;
         recordDecision(decision, { tagged: tagged !== undefined });
       }
