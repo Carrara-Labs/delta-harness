@@ -95,6 +95,14 @@ Fields:
   required: the whole run input is never sent (a dispatch card carries a run token). Markers,
   not regexes: linear, no backtracking on hostile input. No marker match = the policy
   abstains (`skipped: no_ask`).
+  `"thread": N` (0..8, needs `until`) prepends the asks of up to N earlier runs of the same
+  session, oldest first, as "Earlier in this conversation the user asked, in order: 1. ...
+  Now the user asks: ...". Built once per run from the `runs` table ordered by `seq` (never
+  by timestamp) and only from earlier inputs framed by BOTH markers, so a card's tail (token,
+  routing) never rides blind; the current ask is reserved and history is trimmed oldest-first
+  under 6,000 chars. Why: on the full battery every first-turn disagreement went to the judge
+  29-0 under two blind adjudicators, and every follow-up disagreement was the judge reading
+  "the same, but in London" without "the same".
 - `questions`: Noul only in this slice (a probability that a statement is true), identifiers
   as keys, `instructions` up to 2,000 chars, optional `criteria` `{true, false}`. `` `row` ``
   in an instruction is rewritten to `` `rows[i]` `` per row.
@@ -124,8 +132,14 @@ not the elided middle). Inside `JudgeLane.judge`:
 4. Answers are matched by generated id and must be a finite noul in [0,1]; anything else
    abstains that row. A provider error body is scrubbed before it reaches telemetry; the
    answering model id must be a plain identifier; usage must be a finite bounded count.
-5. The decision is emitted and the cost is charged to the run once through `chargeUsage`
-   (dollars only, never tokens: a judge call reads the result, it is not model context).
+5. Before the first request the call reserves against the run's judge rail (`judgeRail`, one
+   per run, sized from the outbound characters at the pinned price, refused as
+   `skipped: budget` when the reservation would exceed the remaining run budget); the cost is
+   charged to the run at reservation and settled to what was actually billed (dollars only,
+   never tokens: a judge call reads the result, it is not model context). Persisted as
+   `usage.judgeUsd`, so a resumed run does not re-bill.
+6. The decision is emitted with `charged_usd`, `row_scores` (payload-consent gated) and the
+   counters.
 
 Guarantees: the tool result string is never touched; the lane never throws into a turn; rows
 are never lost (judged + abstained + capped = rows_in); nothing the judge returns is inserted
