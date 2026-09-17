@@ -415,15 +415,25 @@ export function resolveThreadAsk(
   const current = resolveAsk(ask, runInput);
   if (current === undefined) return undefined;
   if ("literal" in ask || !ask.thread) return current;
+  // An EARLIER input is only ever used when both markers frame it: without the end marker the
+  // extraction would run to the end of that card (its token and routing text included), which is
+  // acceptable for the current ask the operator can see, never for history sent blind.
+  const strict = (p: string) =>
+    ask.until && !p.slice(p.indexOf(ask.after) + ask.after.length).includes(ask.until)
+      ? undefined
+      : resolveAsk(ask, p);
   const earlier = priorInputs
     .slice(-ask.thread)
-    .map((p) => resolveAsk(ask, p))
+    .map((p) => (p.includes(ask.after) ? strict(p) : undefined))
     .filter((p): p is string => p !== undefined);
   if (!earlier.length) return current;
-  const text = `Earlier in this conversation the user asked, in order:\n${earlier
-    .map((p, i) => `${i + 1}. ${p}`)
-    .join("\n")}\nNow the user asks: ${current}`;
-  return text.length <= THREAD_ASK_CHARS ? text : `${text.slice(0, THREAD_ASK_CHARS - 1)}…`;
+  // The current ask always fits; history is trimmed oldest-first to what the cap leaves.
+  const tail = `\nNow the user asks: ${current}`;
+  const head = "Earlier in this conversation the user asked, in order:\n";
+  let lines = earlier.map((p, i) => `${i + 1}. ${p}`);
+  while (lines.length && head.length + lines.join("\n").length + tail.length > THREAD_ASK_CHARS)
+    lines = lines.slice(1).map((l, i) => l.replace(/^\d+\. /, `${i + 1}. `));
+  return lines.length ? `${head}${lines.join("\n")}${tail}` : current;
 }
 
 // --- the wire ---

@@ -90,6 +90,8 @@ export type ToolCtx = {
   /** The run's judge spend rail (judge lane): one admission gate for the shadow lane and the
    * tool, persisted on the run row, and bounded by the run's own dollar budget. */
   judgeRail?: JudgeRail;
+  /** The earlier asks' inputs of this run's session, oldest first, read once per run. */
+  judgePriorInputs?: () => readonly string[];
   signal?: AbortSignal;
   /** The run's provider — for tools that need a model call (eval_n judging,
    * result summarization). Absent in bare tool contexts. */

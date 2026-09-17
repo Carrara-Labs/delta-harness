@@ -268,15 +268,13 @@ function runInputOf(run: RunRow): string | undefined {
   }
 }
 
-/** The inputs of the earlier runs in this run's session, oldest first, capped: the thread a
- * follow-up ask continues. */
+/** The inputs of the earlier runs in this run's session in conversation order (by `seq`, never
+ * by timestamp: milliseconds tie), oldest first, capped. */
 function priorInputsOf(db: Database, run: RunRow, max: number): string[] {
   if (max <= 0) return [];
   const rows = db
-    .query(
-      "SELECT request FROM runs WHERE session_id = ? AND created_at < ? ORDER BY created_at DESC LIMIT ?",
-    )
-    .all(run.session_id, run.created_at, max) as { request: string }[];
+    .query("SELECT request FROM runs WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?")
+    .all(run.session_id, run.seq, max) as { request: string }[];
   return rows
     .map((x) => runInputOf({ request: x.request } as RunRow))
     .filter((x): x is string => x !== undefined)
@@ -523,6 +521,7 @@ export async function executeRun(
     (usage as { judgeUsd?: number }).judgeUsd = judgeUsd;
     db.query("UPDATE runs SET usage = ? WHERE id = ?").run(JSON.stringify(usage), run.id);
   };
+  let priorInputsCache: string[] | undefined;
   const judgeRail: JudgeRail = {
     reserve: (usd) => {
       const cap = deps.judgeTool?.budget.max_cost_per_run_usd ?? Number.POSITIVE_INFINITY;
@@ -586,6 +585,18 @@ export async function executeRun(
     ...(deps.judge
       ? {
           judgeRail,
+          judgePriorInputs: () => {
+            if (priorInputsCache === undefined) {
+              const max = Math.max(
+                0,
+                ...(deps.judge as JudgeLane).policies.map((p) =>
+                  "literal" in p.ask ? 0 : (p.ask.thread ?? 0),
+                ),
+              );
+              priorInputsCache = priorInputsOf(db, run, max);
+            }
+            return priorInputsCache;
+          },
           ...(deps.judgeTool
             ? {
                 judgeTool: (args: Record<string, unknown>) =>
@@ -1987,8 +1998,7 @@ async function execCall(
   if (deps.judge && judgePolicy && preCapForJudge !== undefined) {
     // Admission through the run's shared rail: an upper bound on the state (the result itself)
     // plus the questions, or the lane abstains for this result.
-    const priorInputs =
-      "literal" in judgePolicy.ask ? [] : priorInputsOf(db, run, judgePolicy.ask.thread ?? 0);
+    const priorInputs = "literal" in judgePolicy.ask ? [] : (ctx.judgePriorInputs?.() ?? []);
     const shadowEstimate = (() => {
       try {
         const rows = resolveRows(JSON.parse(preCapForJudge), judgePolicy);

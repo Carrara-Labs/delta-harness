@@ -235,6 +235,22 @@ describe("state assembly", () => {
       "Earlier in this conversation the user asked, in order:\n1. Narrow to SF or NY\nNow the user asks: remove anyone who moved in the last 6 months",
     );
     expect(resolveThreadAsk({ ...a, thread: 0 }, "QUESTION: x", prior)).toBe("x");
+    // an earlier card WITHOUT the end marker is skipped, never sent to the end of its text
+    const leaky = ["QUESTION: earlier ask tok_abc routing card text"];
+    expect(resolveThreadAsk(a, "QUESTION: now\n\nRouting", leaky)).toBe("now");
+    // the current ask always survives the combined cap; history is trimmed oldest-first
+    const huge = Array.from(
+      { length: 4 },
+      (_, i) => `QUESTION: ${String(i).repeat(1_900)}\n\nRouting`,
+    );
+    const capped = resolveThreadAsk(
+      { ...a, thread: 4 },
+      "QUESTION: the current one\n\nRouting",
+      huge,
+    );
+    expect(capped).toContain("Now the user asks: the current one");
+    expect((capped ?? "").length).toBeLessThanOrEqual(6_000);
+    expect(capped).not.toContain("1. 0000"); // the oldest went first
     expect(resolveThreadAsk(a, "no marker", prior)).toBeUndefined(); // the current ask is required
     expect(() =>
       parseJudgeFile(withRows({ ask: { from: "run.input", after: "Q:", thread: 9 } })),
