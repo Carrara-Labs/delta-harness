@@ -573,22 +573,39 @@ const nested = (v: unknown, n: number) =>
 
 /** Bound one field's value: scalars as-is (strings scrubbed + clipped), arrays to a few clipped
  * items, objects to a clipped JSON string. Nothing nested rides unbounded or unscrubbed. */
-function boundValue(v: unknown): unknown {
+function boundValue(v: unknown, clipped: { yes: boolean }): unknown {
   if (v === null || typeof v === "number" || typeof v === "boolean") return v;
-  if (typeof v === "string") return leaf(v, LEAF_CHARS);
-  if (Array.isArray(v))
-    return v
-      .slice(0, ARRAY_ITEMS)
-      .map((x) =>
-        typeof x === "string"
-          ? leaf(x, ITEM_CHARS)
-          : typeof x === "number" || typeof x === "boolean" || x === null
-            ? x
-            : nested(x, ITEM_CHARS),
-      );
-  if (typeof v === "object") return nested(v, LEAF_CHARS);
+  if (typeof v === "string") {
+    if (v.length > LEAF_CHARS) clipped.yes = true;
+    return leaf(v, LEAF_CHARS);
+  }
+  if (Array.isArray(v)) {
+    if (v.length > ARRAY_ITEMS) clipped.yes = true;
+    return v.slice(0, ARRAY_ITEMS).map((x) => {
+      if (typeof x === "string") {
+        if (x.length > ITEM_CHARS) clipped.yes = true;
+        return leaf(x, ITEM_CHARS);
+      }
+      if (typeof x === "number" || typeof x === "boolean" || x === null) return x;
+      const s = nested(x, ITEM_CHARS);
+      if (s.endsWith("…")) clipped.yes = true;
+      return s;
+    });
+  }
+  if (typeof v === "object") {
+    const s = nested(v, LEAF_CHARS);
+    if (s.endsWith("…")) clipped.yes = true;
+    return s;
+  }
   return undefined;
 }
+
+/** The key a field takes in the projected state: a dot path flattened so a question can name it
+ * as `rows[i].<key>` (Jev reads backticked dot paths; a literal dot in a key would not resolve). */
+export const safeKey = (f: string) => f.replace(/\[(\d+)\]/g, "_$1").replace(/\./g, "_");
+/** Engine-authored keys on a projected row; never a field name. */
+export const TRUNCATED_KEY = "_truncated";
+export const CLIPPED_KEY = "_clipped";
 
 /** The projected row the judge sees: the allowlisted fields, each bounded, the whole under ROW_CHARS. */
 export function projectRow(
@@ -596,19 +613,47 @@ export function projectRow(
   fields: readonly string[],
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
+  const clipped: string[] = [];
   let size = 2;
   for (const f of fields) {
-    const v = boundValue(getPath(row, f));
+    const c = { yes: false };
+    const v = boundValue(getPath(row, f), c);
     if (v === undefined) continue;
-    const s = JSON.stringify(v).length + f.length + 4;
+    const key = safeKey(f);
+    const s = JSON.stringify(v).length + key.length + 4;
     if (size + s > ROW_CHARS) {
-      out._truncated = true;
+      out[TRUNCATED_KEY] = true; // this field and every later one were dropped whole
       break;
     }
-    out[f] = v;
+    out[key] = v;
+    if (c.yes) clipped.push(f);
     size += s;
   }
+  if (clipped.length) out[CLIPPED_KEY] = clipped;
   return out;
+}
+
+/** Bind `row` and `row.<path>` in a question to batch row `j`, with the path flattened the way
+ * `projectRow` keys it. */
+export function bindRow(text: string, j: number): string {
+  return text.replace(/`row(?:\.([^`]*))?`/g, (_m, p?: string) =>
+    p ? `\`rows[${j}].${safeKey(p)}\`` : `\`rows[${j}]\``,
+  );
+}
+
+/** The exact size of the requests a policy would send for these rows: what the spend
+ * reservation is based on. Character count of state + questions per batch, summed. */
+export function outboundChars(
+  policy: JudgePolicy,
+  ask: string,
+  rows: Record<string, unknown>[],
+): number {
+  let chars = 0;
+  for (let i = 0; i < rows.length; i += policy.batch) {
+    const req = buildRequest(policy, ask, rows.slice(i, i + policy.batch));
+    chars += JSON.stringify(req.state).length + JSON.stringify(req.questions).length;
+  }
+  return chars;
 }
 
 /** The question id the engine generates per row: `<question>__<row index in batch>`. */
@@ -629,10 +674,7 @@ export function buildRequest(
         type: "noul",
         // `row` and `row.<field>` bind to this batch row; the text is scrubbed like every
         // other string that leaves the box (questions can be agent-authored via the tool).
-        instructions: scrubText(q.instructions).replace(
-          /`row(\.[^`]*)?`/g,
-          (_m, f) => `\`rows[${j}]${f ?? ""}\``,
-        ),
+        instructions: bindRow(scrubText(q.instructions), j),
         ...(q.criteria
           ? {
               criteria: Object.fromEntries(
@@ -688,7 +730,11 @@ export type Decision = {
   p10?: number;
   p50?: number;
   calls: number;
+  /** Metered spend: tokens the provider reported, priced. */
   cost_usd: number;
+  /** What the run is charged: metered spend plus a conservative estimate for every request
+   * that was dispatched and failed ambiguously (a timeout after send may still have billed). */
+  charged_usd: number;
   input_tokens: number;
   latency_ms: number;
   model: string;
@@ -800,6 +846,7 @@ export class JudgeLane {
       row_scores: [],
       calls: 0,
       cost_usd: 0,
+      charged_usd: 0,
       input_tokens: 0,
       latency_ms: 0,
       model: this.cfg.model,
@@ -865,13 +912,14 @@ export class JudgeLane {
           continue;
         }
         let r: JudgeResult | undefined;
+        let req: ReturnType<typeof buildRequest> = { state: null, questions: {} };
         try {
           const after = halted();
           if (after) abstain(slice.length, after);
           else {
             // Projection or the client can throw on a pathological row (a stringify past the
             // stack, a broken fetch implementation); that batch abstains, the loop goes on.
-            const req = buildRequest(policy, ask, slice);
+            req = buildRequest(policy, ask, slice);
             r = await this.cfg.client(req.state, req.questions, ac.signal);
           }
         } catch {
@@ -887,7 +935,15 @@ export class JudgeLane {
           // must not cool the lane down for every other run.
           const ours = r.class === "timeout" && ac.signal.aborted;
           if (ours) d.skipped = d.skipped ?? "deadline";
-          else if (++this.failures >= COOLDOWN_AFTER) this.cooldownUntil = this.now() + COOLDOWN_MS;
+          else {
+            if (++this.failures >= COOLDOWN_AFTER) this.cooldownUntil = this.now() + COOLDOWN_MS;
+            // Dispatched and failed after the fact: the provider may have billed the input.
+            // Charge a conservative estimate so an outage cannot become free judging.
+            if (r.class === "timeout" || r.class === "transient")
+              d.charged_usd +=
+                ((JSON.stringify(req.state).length + JSON.stringify(req.questions).length) / 3) *
+                (this.cfg.pricePerMtok / 1e6);
+          }
           emit({
             policy: policy.name,
             mode: "shadow",
@@ -903,6 +959,7 @@ export class JudgeLane {
         this.failures = 0;
         const cost = (r.inputTokens * this.cfg.pricePerMtok) / 1e6;
         d.cost_usd += cost;
+        d.charged_usd += cost;
         d.input_tokens += r.inputTokens;
         d.model = r.model;
         emit({

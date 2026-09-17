@@ -42,6 +42,14 @@ export type ArtifactPage = {
 export type TodoStatus = "pending" | "doing" | "done" | "dropped";
 export type TodoItem = { text: string; status: TodoStatus };
 
+export type JudgeRail = {
+  /** Reserve `usd`; returns the amount granted (0 = none). Persisted immediately (a crash keeps
+   * the reservation as spend, conservatively). */
+  reserve: (usd: number) => number;
+  /** Replace the reservation with the actual charge and record it on the run. */
+  settle: (granted: number, charged: number) => void;
+};
+
 export type ToolCtx = {
   /** Workspace root for file tools; absolute path. */
   workspace: string;
@@ -79,6 +87,9 @@ export type ToolCtx = {
   /** The `judge` tool's hands (judge lane, slice 2): run an agent-designed judgment over rows of
    * this run through the operator's rails. Absent unless the lane and the rails are configured. */
   judgeTool?: (args: Record<string, unknown>) => Promise<string>;
+  /** The run's judge spend rail (judge lane): one admission gate for the shadow lane and the
+   * tool, persisted on the run row, and bounded by the run's own dollar budget. */
+  judgeRail?: JudgeRail;
   signal?: AbortSignal;
   /** The run's provider — for tools that need a model call (eval_n judging,
    * result summarization). Absent in bare tool contexts. */

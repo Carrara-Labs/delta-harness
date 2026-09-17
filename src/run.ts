@@ -49,6 +49,7 @@ import {
   capAndSpill,
   elide,
   elidedArgsRejection,
+  type JudgeRail,
   spillPathFor,
   spillRunPrefix,
   type ToolCtx,
@@ -463,19 +464,6 @@ export async function executeRun(
   let researchSeq = 0; // distinct artifact dirs per `research` call within this run
   let researchInFlight = false;
   /** Dollars this run spent on the judge tool; the operator's per-run rail compares against it. */
-  /** Dollars this run has spent on the judge (tool AND shadow lane): the run's own judge.decision
-   * events are the ledger, so a resume never re-opens the rail; reservations are in flight. */
-  const judgeSpentUsd = (): number =>
-    Number(
-      (
-        db
-          .query(
-            "SELECT COALESCE(SUM(json_extract(data, '$.cost_usd')), 0) AS usd FROM events WHERE run_id = ? AND type = 'judge.decision'",
-          )
-          .get(run.id) as { usd: number | null } | null
-      )?.usd ?? 0,
-    );
-  let judgeReservedUsd = 0;
   // Turn-failure integrity (0.2.7): a `remember` write commits DELTA.md the instant it succeeds
   // (durable, snapshotted) — even if the turn later hits the budget wall. Track it so finalize can
   // acknowledge the committed side effect instead of returning a bare "failed", which reads as
@@ -504,6 +492,40 @@ export async function executeRun(
     maxCostUsd: Math.max(0, profile.budget.maxCostUsd - usage.costUsd),
   });
   const scratchRoot = resolve(deps.scratchDir ?? deps.workspace);
+  // The judge spend rail (judge lane): ONE admission gate for the shadow lane and the `judge`
+  // tool. Spend is persisted on the run row (`usage.judgeUsd`) the moment it is reserved, so a
+  // crash keeps the reservation as spend (conservative) and a resume never re-opens the rail;
+  // it is also bounded by the run's own dollar budget, so the judge can never be the call that
+  // takes a run past its ceiling.
+  let judgeUsd = Number((usage as { judgeUsd?: number }).judgeUsd ?? 0);
+  const persistJudgeUsd = () => {
+    (usage as { judgeUsd?: number }).judgeUsd = judgeUsd;
+    db.query("UPDATE runs SET usage = ? WHERE id = ?").run(JSON.stringify(usage), run.id);
+  };
+  const judgeRail: JudgeRail = {
+    reserve: (usd) => {
+      const cap = deps.judgeTool?.budget.max_cost_per_run_usd ?? Number.POSITIVE_INFINITY;
+      if (!Number.isFinite(usd) || usd < 0) return 0;
+      if (usd > cap - judgeUsd) return 0;
+      if (usd > remainingBudget().maxCostUsd) return 0;
+      judgeUsd += usd;
+      persistJudgeUsd();
+      return usd;
+    },
+    settle: (granted, charged) => {
+      judgeUsd += charged - granted;
+      if (charged > 0)
+        addUsage(usage, {
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          total: 0,
+          costUsd: charged,
+        });
+      persistJudgeUsd();
+    },
+  };
   const ctx: ToolCtx = {
     workspace: resolve(deps.workspace),
     scratchDir: scratchRoot,
@@ -533,61 +555,49 @@ export async function executeRun(
     // The agent-callable `judge` tool (slice 2): bound to THIS run's journal (a call id is a
     // handle, never a path), charged to this run, with the run's cancellation and a per-run
     // dollar rail the operator set. Absent unless the lane and the rails are configured.
-    ...(deps.judge && deps.judgeTool
+    ...(deps.judge
       ? {
-          judgeTool: (args: Record<string, unknown>) =>
-            runJudgeTool(args, {
-              lane: deps.judge as JudgeLane,
-              rails: deps.judgeTool as JudgeToolRails,
-              pricePerMtok: deps.judgePricePerMtok ?? 0,
-              // A call id is a handle to THIS run's journal. The journal holds the post-cap
-              // text; when that text carries the spill marker the complete result is at the
-              // engine's own deterministic spill path (never a path parsed out of the text).
-              callResult: (callId) => {
-                const row = db
-                  .query(
-                    "SELECT tool, result FROM journal WHERE run_id = ? AND call_id = ? AND status = 'done'",
-                  )
-                  .get(run.id, callId) as { tool: string; result: string | null } | null;
-                if (!row || row.result == null) return null;
-                if (row.result.includes("full output saved to ")) {
-                  try {
-                    const full = readFileSync(spillPathFor(scratchRoot, run.id, callId), "utf8");
-                    if (full) return { tool: row.tool, result: full };
-                  } catch {
-                    /* fall through to the capped text */
-                  }
-                }
-                return { tool: row.tool, result: row.result };
-              },
-              reserve: (usd) => {
-                const cap = (deps.judgeTool as JudgeToolRails).budget.max_cost_per_run_usd;
-                if (usd > cap - judgeSpentUsd() - judgeReservedUsd) return 0;
-                judgeReservedUsd += usd;
-                return usd;
-              },
-              settle: (granted, actual) => {
-                judgeReservedUsd -= granted;
-                if (actual > 0) {
-                  addUsage(usage, {
-                    input: 0,
-                    output: 0,
-                    cacheRead: 0,
-                    cacheWrite: 0,
-                    total: 0,
-                    costUsd: actual,
-                  });
-                  db.query("UPDATE runs SET usage = ? WHERE id = ?").run(
-                    JSON.stringify(usage),
-                    run.id,
-                  );
-                }
-              },
-              emitCall: (attrs) => events.emit("judge.call", { ...spine, turn: stepCount }, attrs),
-              emitDecision: (attrs) =>
-                events.emit("judge.decision", { ...spine, turn: stepCount }, attrs),
-              ...(opts.signal ? { signal: opts.signal } : {}),
-            }),
+          judgeRail,
+          ...(deps.judgeTool
+            ? {
+                judgeTool: (args: Record<string, unknown>) =>
+                  runJudgeTool(args, {
+                    lane: deps.judge as JudgeLane,
+                    rails: deps.judgeTool as JudgeToolRails,
+                    pricePerMtok: deps.judgePricePerMtok ?? 0,
+                    rail: judgeRail,
+                    // A call id is a handle to THIS run's journal. The journal holds the post-cap
+                    // text; when that text carries the spill marker the complete result is at
+                    // the engine's own deterministic spill path (the current scratch root, else
+                    // the workspace it may have lived under before a relocation), never a path
+                    // parsed out of the text.
+                    callResult: (callId) => {
+                      const row = db
+                        .query(
+                          "SELECT tool, result FROM journal WHERE run_id = ? AND call_id = ? AND status = 'done'",
+                        )
+                        .get(run.id, callId) as { tool: string; result: string | null } | null;
+                      if (!row || row.result == null) return null;
+                      if (row.result.includes("full output saved to ")) {
+                        for (const root of [scratchRoot, resolve(deps.workspace)]) {
+                          try {
+                            const full = readFileSync(spillPathFor(root, run.id, callId), "utf8");
+                            if (full) return { tool: row.tool, result: full };
+                          } catch {
+                            /* try the next root, then the capped text */
+                          }
+                        }
+                      }
+                      return { tool: row.tool, result: row.result };
+                    },
+                    emitCall: (attrs) =>
+                      events.emit("judge.call", { ...spine, turn: stepCount }, attrs),
+                    emitDecision: (attrs) =>
+                      events.emit("judge.decision", { ...spine, turn: stepCount }, attrs),
+                    ...(opts.signal ? { signal: opts.signal } : {}),
+                  }),
+              }
+            : {}),
         }
       : {}),
     research: async (tasks) => {
@@ -1947,6 +1957,23 @@ async function execCall(
   // judge's own charge, which shadow accepts.
   const judgePolicy = deps.judge?.policyFor(name);
   if (deps.judge && judgePolicy && preCapForJudge !== undefined) {
+    // Admission through the run's shared rail: an upper bound on the state (the result itself)
+    // plus the questions, or the lane abstains for this result.
+    const shadowEstimate =
+      ((preCapForJudge.length + JSON.stringify(judgePolicy.questions).length * 40) / 3) *
+      ((deps.judgePricePerMtok ?? 0) / 1e6);
+    const granted = ctx.judgeRail ? ctx.judgeRail.reserve(shadowEstimate) : shadowEstimate;
+    if (ctx.judgeRail && granted < shadowEstimate) {
+      events.emit("judge.decision", spine, {
+        policy: judgePolicy.name,
+        mode: "shadow",
+        tool: name,
+        call_id: call.id,
+        skipped: "budget",
+        rows_in: 0,
+      });
+      return;
+    }
     try {
       const decision = await deps.judge.judge(
         judgePolicy,
@@ -1958,18 +1985,11 @@ async function execCall(
         },
         (attrs) => events.emit("judge.call", spine, attrs),
       );
+      ctx.judgeRail?.settle(granted, decision.charged_usd);
       const { scores, row_scores: _rowScores, ...rest } = decision;
       events.emit("judge.decision", spine, { ...rest, scores: JSON.stringify(scores) });
-      if (decision.cost_usd > 0)
-        ctx.chargeUsage?.({
-          input: 0,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          total: 0,
-          costUsd: decision.cost_usd,
-        });
     } catch (e) {
+      ctx.judgeRail?.settle(granted, granted);
       events.emit("judge.decision", spine, {
         policy: judgePolicy.name,
         mode: "shadow",

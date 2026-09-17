@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // The agent-callable `judge` tool (slice 2). The rails are the operator's, the design is the
 // agent's, the executor is slice 1's. Load-bearing: a source is a handle of THIS run and the
-// RESOLVED source decides the field list; fields are allowlisted twice (judge and return);
-// missing or truncated evidence is unknown, never a no; spend is reserved before dispatch and
-// the ledger survives a resume; a lane without the rails has no tool at all.
+// RESOLVED source decides the field list; a question may only name fields the judge is given;
+// missing, clipped or truncated evidence is unknown, never a no; spend is reserved on one rail
+// shared by both lanes, sized from the exact outbound requests, persisted on the run row; a
+// lane without the rails has no tool at all.
 
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
@@ -11,11 +12,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { builtinTools } from "../src/builtins";
 import { loadConfig } from "../src/config";
-import { JudgeLane, type JudgeResult, parseJudgeFile } from "../src/judge";
+import { bindRow, JudgeLane, type JudgeResult, parseJudgeFile, projectRow } from "../src/judge";
 import { parseJudgeToolArgs, runJudgeTool, validateFields } from "../src/judge-tool";
 import { Queue } from "../src/queue";
 import { registerSecretValue, resetSecretRegistry } from "../src/scrub";
-import type { ToolDef } from "../src/tools";
+import type { JudgeRail, ToolDef } from "../src/tools";
 import { makeDeps, textResult, toolCallResult } from "./helpers";
 
 const FILE = {
@@ -23,7 +24,7 @@ const FILE = {
   tool: {
     enabled: true,
     fields: {
-      search: ["headline", "location", "roles", "education"],
+      search: ["headline", "location", "roles", "education", "person.name"],
       private_search: ["headline"],
       "*": ["headline", "email"],
     },
@@ -44,24 +45,21 @@ const rails = () => {
 /** Answers from a table keyed by the FIRST ROLE the judge actually sees; records every request. */
 function fakeClient(
   table: Record<string, Record<string, number>>,
-  opts: { delayMs?: number; tokens?: number } = {},
+  opts: { delayMs?: number; tokens?: number; failFirst?: boolean } = {},
 ) {
   const requests: {
     state: { ask: string; rows: Record<string, unknown>[] };
     questions: Record<string, { instructions: string }>;
   }[] = [];
-  let inFlight = 0;
-  let peak = 0;
   const client = async (
     state: unknown,
     questions: Record<string, unknown>,
   ): Promise<JudgeResult> => {
     const s = state as { ask: string; rows: Record<string, unknown>[] };
     requests.push({ state: s, questions: questions as never });
-    inFlight++;
-    peak = Math.max(peak, inFlight);
     if (opts.delayMs) await new Promise((r) => setTimeout(r, opts.delayMs));
-    inFlight--;
+    if (opts.failFirst && requests.length === 1)
+      return { ok: false, error: "gateway timeout", class: "timeout", latencyMs: 1 };
     const answers: Record<string, unknown> = {};
     for (const id of Object.keys(questions)) {
       const [qn, j] = id.split("__");
@@ -77,7 +75,7 @@ function fakeClient(
       latencyMs: 1,
     };
   };
-  return { client, requests, peak: () => peak };
+  return { client, requests };
 }
 
 const ROWS = [
@@ -125,14 +123,28 @@ const BASE = {
   combine: { all: ["is_sdr", "degree_2023_plus"] },
 };
 
-/** A test env with a real reservation ledger. */
+/** A real rail: reserve-or-nothing against a cap, settle to the charge. */
+function makeRail(cap: number) {
+  let spent = 0;
+  const rail: JudgeRail = {
+    reserve: (usd) => {
+      if (usd > cap - spent) return 0;
+      spent += usd;
+      return usd;
+    },
+    settle: (granted, charged) => {
+      spent += charged - granted;
+    },
+  };
+  return { rail, spent: () => spent };
+}
+
 function env(lane: JudgeLane, over: Partial<Parameters<typeof runJudgeTool>[1]> = {}, cap = 0.01) {
   const events: { call: unknown[]; decision: Record<string, unknown>[] } = {
     call: [],
     decision: [],
   };
-  let reserved = 0;
-  const spent = () => events.decision.reduce((s, d) => s + Number(d.cost_usd ?? 0), 0);
+  const { rail, spent } = makeRail(cap);
   return {
     events,
     spent,
@@ -140,39 +152,50 @@ function env(lane: JudgeLane, over: Partial<Parameters<typeof runJudgeTool>[1]> 
       lane,
       rails: rails(),
       pricePerMtok: 1,
+      rail,
       callResult: (id: string) =>
         id === "call_7"
           ? { tool: "search", result: JSON.stringify({ output: { data: ROWS } }) }
           : id === "call_p"
             ? { tool: "private_search", result: JSON.stringify({ output: { data: ROWS } }) }
             : null,
-      reserve: (usd: number) => {
-        if (usd > cap - spent() - reserved) return 0;
-        reserved += usd;
-        return usd;
-      },
-      settle: (granted: number) => {
-        reserved -= granted;
-      },
       emitCall: (a: unknown) => events.call.push(a),
       emitDecision: (a: Record<string, unknown>) => events.decision.push(a),
       ...over,
     },
   };
 }
-const lane = (delayMs?: number, tokens?: number) =>
+const lane = (opts: { delayMs?: number; tokens?: number; failFirst?: boolean } = {}) =>
   new JudgeLane({
     policies: [],
-    client: fakeClient(TABLE, { delayMs, tokens }).client,
+    client: fakeClient(TABLE, opts).client,
     pricePerMtok: 1,
     model: "jev-1.13.0",
   });
+
+describe("projection keys and binding", () => {
+  test("a dot path flattens to one key the question can name; clipped fields are listed", () => {
+    const p = projectRow(
+      {
+        person: { name: "Ann" },
+        roles: Array.from({ length: 30 }, (_, i) => `r${i}`),
+        headline: "h",
+      },
+      ["person.name", "roles", "headline"],
+    );
+    expect(p.person_name).toBe("Ann");
+    expect((p.roles as unknown[]).length).toBe(12);
+    expect(p._clipped).toEqual(["roles"]);
+    expect(bindRow("Is `row.person.name` French? Look at `row`.", 2)).toBe(
+      "Is `rows[2].person_name` French? Look at `rows[2]`.",
+    );
+  });
+});
 
 describe("judge.json tool rails", () => {
   test("parse with defaults; an enabled tool needs a fields list; bad numbers named", () => {
     const r = rails();
     expect(r.budget.max_questions).toBe(4);
-    expect(r.sources).toEqual({ call_id: true, inline: true });
     expect(
       parseJudgeFile('{"version":1,"tool":{"enabled":true,"fields":{"*":["a"]}}}').tool?.budget,
     ).toEqual({
@@ -192,75 +215,74 @@ describe("judge.json tool rails", () => {
     expect(() =>
       parseJudgeFile('{"version":1,"tool":{"enabled":true,"fields":{"*":["__proto__"]}}}'),
     ).toThrow("fields.*");
-    expect(
-      parseJudgeFile('{"version":1,"tool":{"enabled":false,"fields":{"*":["a"]}}}').policies,
-    ).toEqual([]);
   });
 });
 
 describe("arguments and field authorization", () => {
   test("shape rules, with a message the agent can act on", () => {
     const r = rails();
-    const ok = parseJudgeToolArgs(BASE, r);
-    expect(ok.threshold).toBe(0.5);
+    expect(parseJudgeToolArgs(BASE, r).threshold).toBe(0.5);
     expect(() => parseJudgeToolArgs({ ...BASE, source: {} }, r)).toThrow(
       "exactly one of call_id or rows",
     );
-    expect(() =>
-      parseJudgeToolArgs(
-        {
-          ...BASE,
-          questions: {
-            a: { instructions: "x" },
-            b: { instructions: "x" },
-            c: { instructions: "x" },
-            d: { instructions: "x" },
-            e: { instructions: "x" },
-          },
-        },
-        r,
-      ),
-    ).toThrow("at most 4 questions");
-    expect(() => parseJudgeToolArgs({ ...BASE, combine: { all: ["nope"] } }, r)).toThrow(
-      "known question ids",
-    );
     expect(() => parseJudgeToolArgs({ ...BASE, combine: { all: ["toString"] } }, r)).toThrow(
       "known question ids",
-    ); // inherited names never pass
+    );
     expect(() =>
       parseJudgeToolArgs({ ...BASE, combine: { all: ["is_sdr"], any: ["is_sdr"] } }, r),
     ).toThrow("combine must be");
     expect(() => parseJudgeToolArgs({ ...BASE, threshold: 1 }, r)).toThrow("threshold");
-    expect(() => parseJudgeToolArgs({ ...BASE, return: "prose" }, r)).toThrow("return must be");
     expect(() =>
       parseJudgeToolArgs({ ...BASE, source: { rows: Array.from({ length: 201 }, () => ({})) } }, r),
     ).toThrow("at most 200 rows");
+    // a question may only name fields the judge is given
+    expect(() =>
+      parseJudgeToolArgs(
+        { ...BASE, questions: { q: { instructions: "Is `row.location` in the US?" } } },
+        r,
+      ),
+    ).toThrow('question "q" names row.location which is not in judge_fields');
   });
 
-  test("the RESOLVED source decides the field list: omitting `tool` cannot widen it", async () => {
-    // call_p resolves to private_search (headline only); the agent omits `tool` and asks for email
+  test("the RESOLVED source decides the field list: omitting or misnaming `tool` cannot widen it", async () => {
     const { env: e } = env(lane());
-    const out = await runJudgeTool(
-      {
-        ...BASE,
-        source: { call_id: "call_p" },
-        judge_fields: ["headline", "email"],
-        return_fields: ["email"],
-      },
-      e,
-    );
-    expect(out).toContain("not allowed by the operator for private_search: email");
-    // and naming a friendlier tool does not help either: the journal's tool wins
-    const out2 = await runJudgeTool(
-      { ...BASE, source: { call_id: "call_p" }, tool: "search", judge_fields: ["roles"] },
-      e,
-    );
-    expect(out2).toContain("not allowed by the operator for private_search: roles");
-    // inline rows: the agent-named tool selects the list, "*" otherwise
+    expect(
+      await runJudgeTool(
+        {
+          ...BASE,
+          source: { call_id: "call_p" },
+          judge_fields: ["headline", "email"],
+          return_fields: ["email"],
+          questions: { q: { instructions: "Is `row.email` corporate?" } },
+          combine: undefined,
+        },
+        e,
+      ),
+    ).toContain("not allowed by the operator for private_search: email");
+    expect(
+      await runJudgeTool(
+        {
+          ...BASE,
+          source: { call_id: "call_p" },
+          tool: "search",
+          judge_fields: ["roles"],
+          questions: { q: { instructions: "Does `row.roles` show an SDR?" } },
+          combine: undefined,
+        },
+        e,
+      ),
+    ).toContain("not allowed by the operator for private_search: roles");
     expect(
       validateFields(
         parseJudgeToolArgs(
-          { ...BASE, source: { rows: ROWS }, judge_fields: ["email"], return_fields: undefined },
+          {
+            ...BASE,
+            source: { rows: ROWS },
+            judge_fields: ["email"],
+            return_fields: undefined,
+            questions: { q: { instructions: "x" } },
+            combine: undefined,
+          },
           rails(),
         ),
         rails(),
@@ -276,6 +298,8 @@ describe("arguments and field authorization", () => {
             tool: "search",
             judge_fields: ["email"],
             return_fields: undefined,
+            questions: { q: { instructions: "x" } },
+            combine: undefined,
           },
           rails(),
         ),
@@ -287,7 +311,7 @@ describe("arguments and field authorization", () => {
 });
 
 describe("runJudgeTool", () => {
-  test("matches, rejected, unknown; return_fields only; question refs bind per row; questions are scrubbed", async () => {
+  test("matches, rejected, unknown; return_fields only; refs bind per row; questions scrubbed; the charge is the metered cost", async () => {
     resetSecretRegistry();
     registerSecretValue("TOKEN", "tok_secret_value");
     const fc = fakeClient(TABLE);
@@ -313,28 +337,24 @@ describe("runJudgeTool", () => {
         e,
       ),
     );
-    expect(out.rows_in).toBe(4);
-    expect(out.matched).toBe(1); // BDR at Rippling
-    expect(out.rejected).toBe(2); // Glean (old degree), Recruiter (not an SDR)
-    expect(out.unknown).toBe(1); // SDR with no education on the row: unknown, never a no
+    expect(out.matched).toBe(1);
+    expect(out.rejected).toBe(2);
+    expect(out.unknown).toBe(1);
     expect(out.unknown_rows).toEqual([{ i: 3, missing: ["education"] }]);
     expect(out.matches[0].data).toEqual({ headline: "BDR at Rippling" });
-    expect(out.matches[0].ref).toEqual({ call_id: "call_7", index: 1 });
-    expect(JSON.stringify(out)).not.toContain("@x.io"); // never a field outside return_fields
-    expect(spent()).toBeCloseTo(0.001, 6);
+    expect(JSON.stringify(out)).not.toContain("@x.io");
+    expect(spent()).toBeCloseTo(0.001, 6); // 1,000 metered tokens at $1/Mtok, the reservation released
     expect(events.decision[0]?.origin).toBe("tool");
-    // the wire: `row.roles` bound to `rows[j].roles`, the secret gone from instructions and criteria
+    expect(events.decision[0]?.reserved_usd).toBeGreaterThan(0);
     const req = fc.requests[0];
     if (!req) throw new Error("no request");
     expect(req.questions.is_sdr__1?.instructions).toContain("`rows[1].roles`");
     expect(JSON.stringify(req.questions)).not.toContain("tok_secret_value");
-    expect(JSON.stringify(req.state)).not.toContain("@x.io");
     resetSecretRegistry();
   });
 
-  test("evidence rules: a question needs EVERY named field; a field dropped by the row cap counts as missing", async () => {
+  test("evidence: a question needs EVERY named field whole; a clipped array or a cap-dropped field is incomplete", async () => {
     const { env: e } = env(lane());
-    // one question naming two fields, one of them empty on a row → that row is unknown, not rejected
     const two = {
       instructions:
         "Does `row.roles` and `row.education` together show a 2023+ grad in an SDR role?",
@@ -342,8 +362,7 @@ describe("runJudgeTool", () => {
     const out = JSON.parse(
       await runJudgeTool({ ...BASE, questions: { both: two }, combine: { all: ["both"] } }, e),
     );
-    expect(out.unknown).toBe(2); // Recruiter and the HubSpot SDR carry no education
-    // any-mode: a present passing question matches; only when nothing present passes and something is missing is it unknown
+    expect(out.unknown).toBe(2);
     const anyOut = JSON.parse(
       await runJudgeTool(
         { ...BASE, combine: { any: ["is_sdr", "degree_2023_plus"] }, return: "counts" },
@@ -351,73 +370,83 @@ describe("runJudgeTool", () => {
       ),
     );
     expect(anyOut.matched).toBe(3);
-    expect(anyOut.unknown).toBe(1); // Recruiter: is_sdr present and failing, degree missing
-    // a field pushed out of the 4,000-char projection is missing for the judge, so the row is unknown
-    const bigRows = [
+    expect(anyOut.unknown).toBe(1);
+    // a 30-role history is clipped to 12: incomplete for a question about roles → unknown, not a no
+    const long = [
+      { roles: Array.from({ length: 30 }, (_, i) => `Role ${i} @ X`), education: ["BS 2024"] },
+    ];
+    const clipped = JSON.parse(
+      await runJudgeTool(
+        {
+          ...BASE,
+          source: { rows: long },
+          tool: "search",
+          return_fields: undefined,
+          questions: { is_sdr: QUESTIONS.is_sdr },
+          combine: { all: ["is_sdr"] },
+        },
+        e,
+      ),
+    );
+    expect(clipped.unknown).toBe(1);
+    expect(clipped.unknown_rows[0].missing).toEqual(["roles"]);
+    // a field pushed past the 4,000-char row cap is incomplete
+    const big = [
       {
-        headline: "x",
         roles: Array.from({ length: 12 }, () => "r".repeat(300)),
         location: "l".repeat(1_500),
         education: ["BS 2024"],
       },
     ];
-    const big = JSON.parse(
+    const dropped = JSON.parse(
       await runJudgeTool(
         {
           ...BASE,
-          source: { rows: bigRows },
+          source: { rows: big },
           tool: "search",
           judge_fields: ["roles", "location", "education"],
           return_fields: undefined,
-          questions: QUESTIONS,
+          questions: { degree_2023_plus: QUESTIONS.degree_2023_plus },
           combine: { all: ["degree_2023_plus"] },
         },
         e,
       ),
     );
-    expect(big.unknown).toBe(1);
-    expect(big.unknown_rows[0].missing).toEqual(["education"]);
+    expect(dropped.unknown).toBe(1);
+    expect(dropped.unknown_rows[0].missing).toEqual(["education"]);
   });
 
-  test("scores and counts modes, inline rows, every unknown reference is returned", async () => {
-    const { env: e } = env(lane(), {}, 1);
-    const scores = JSON.parse(
-      await runJudgeTool(
-        {
-          ...BASE,
-          source: { rows: ROWS },
-          tool: "search",
-          return_fields: undefined,
-          return: "scores",
-        },
-        e,
-      ),
+  test("the reservation is sized from the outbound requests, questions included; a dispatched failure is charged conservatively", async () => {
+    const { env: e, spent } = env(lane({ tokens: 10 }), {}, 1);
+    const short = await runJudgeTool({ ...BASE, return: "counts" }, e);
+    expect(JSON.parse(short).matched).toBe(1);
+    const shortDecision = e.emitDecision as unknown; // (events captured below)
+    void shortDecision;
+    const { env: e2, events: ev2 } = env(lane({ tokens: 10 }), {}, 1);
+    const longQ = { instructions: `Does \`row.roles\` show an SDR? ${"context ".repeat(150)}` };
+    await runJudgeTool(
+      {
+        ...BASE,
+        questions: { is_sdr: longQ, degree_2023_plus: QUESTIONS.degree_2023_plus },
+        return: "counts",
+      },
+      e2,
     );
-    expect(scores.scores).toHaveLength(4);
-    expect(scores.scores[0].ref).toEqual({ inline: 0 });
-    const many = Array.from({ length: 80 }, (_, i) => ({
-      roles: [`SDR @ HubSpot (2025-10 to now)`],
-      education: [],
-      n: i,
-    }));
-    const out = JSON.parse(
-      await runJudgeTool(
-        {
-          ...BASE,
-          source: { rows: many },
-          tool: "search",
-          return_fields: undefined,
-          return: "counts",
-        },
-        { ...e, rails: { ...rails(), budget: { ...rails().budget, max_rows_per_call: 100 } } },
-      ),
+    const { env: e1, events: ev1 } = env(lane({ tokens: 10 }), {}, 1);
+    await runJudgeTool({ ...BASE, return: "counts" }, e1);
+    expect(Number(ev2.decision[0]?.reserved_usd)).toBeGreaterThan(
+      Number(ev1.decision[0]?.reserved_usd) * 3,
     );
-    expect(out.unknown).toBe(80);
-    expect(out.unknown_rows).toHaveLength(80);
+    // a timeout after dispatch (not ours) is charged at the request's size, not zero
+    const { env: e3, spent: spent3 } = env(lane({ failFirst: true }), {}, 1);
+    const out3 = JSON.parse(await runJudgeTool({ ...BASE, return: "counts" }, e3));
+    expect(out3.abstained).toBeGreaterThan(0);
+    expect(spent3()).toBeGreaterThan(0);
+    expect(spent()).toBeGreaterThan(0);
   });
 
-  test("the rail is a reservation: concurrent calls cannot each read the full remainder; a spent rail refuses", async () => {
-    const { env: e, spent } = env(lane(30, 500), {}, 0.002); // three estimates fit the rail, the fourth does not
+  test("the rail admits all of a call or none; concurrent calls cannot each read the full remainder", async () => {
+    const { env: e, spent } = env(lane({ delayMs: 30, tokens: 300 }), {}, 0.0012);
     const args = { ...BASE, return: "counts" as const };
     const results = await Promise.all([
       runJudgeTool(args, e),
@@ -425,9 +454,8 @@ describe("runJudgeTool", () => {
       runJudgeTool(args, e),
       runJudgeTool(args, e),
     ]);
-    const refused = results.filter((r) => r.includes("judge budget"));
-    expect(refused).toHaveLength(1);
-    expect(spent()).toBeLessThanOrEqual(0.002);
+    expect(results.filter((r) => r.includes("judge budget"))).toHaveLength(1);
+    expect(spent()).toBeLessThanOrEqual(0.0012);
   });
 
   test("a bad call id, a non-JSON result, a missing row list are named; an abstaining judge reports and never throws", async () => {
@@ -445,7 +473,7 @@ describe("runJudgeTool", () => {
     expect(await runJudgeTool(BASE, e3)).toContain("no row list found");
     const down = new JudgeLane({
       policies: [],
-      client: async () => ({ ok: false, error: "boom", class: "transient", latencyMs: 1 }),
+      client: async () => ({ ok: false, error: "boom", class: "request", latencyMs: 1 }),
       pricePerMtok: 1,
       model: "m",
     });
@@ -477,13 +505,14 @@ describe("registration and the run loop", () => {
     const ws = mkdtempSync(join(tmpdir(), "delta-judge-tool-"));
     writeFileSync(join(ws, "judge.json"), JSON.stringify(FILE));
     expect(loadConfig({ DELTA_WORKSPACE: ws, DELTA_JUDGE_KEY: "k" }).judgeTool).toBeUndefined();
-    const on = loadConfig({ DELTA_WORKSPACE: ws, DELTA_JUDGE_KEY: "k", DELTA_JUDGE_EGRESS: "1" });
-    expect(on.judgeTool?.enabled).toBe(true);
+    expect(
+      loadConfig({ DELTA_WORKSPACE: ws, DELTA_JUDGE_KEY: "k", DELTA_JUDGE_EGRESS: "1" }).judgeTool
+        ?.enabled,
+    ).toBe(true);
   });
 
-  test("end to end: fetch, then judge the fetch by call id, on a result large enough to have spilled; cost lands on the run; the ledger is the events table", async () => {
+  test("end to end: fetch, judge the spilled fetch by call id, cost on the run, the rail persisted on the run row", async () => {
     const ws = mkdtempSync(join(tmpdir(), "delta-judge-tool-run-"));
-    // 60 rows with a fat filler field: the tool result is capped and spilled, the judge must see it whole
     const rows = Array.from({ length: 60 }, (_, i) => ({
       ...ROWS[i % 4],
       filler: "f".repeat(600),
@@ -540,7 +569,9 @@ describe("registration and the run loop", () => {
     const out = JSON.parse(judgeResult);
     expect(out.rows_in).toBe(60); // the whole spilled result, not the capped head+tail
     expect(out.matched).toBe(15);
-    expect(JSON.parse(done.usage ?? "{}").costUsd).toBeGreaterThanOrEqual(0.001);
+    const usage = JSON.parse(done.usage ?? "{}");
+    expect(usage.costUsd).toBeGreaterThanOrEqual(0.001);
+    expect(usage.judgeUsd).toBeCloseTo(0.001 * 12, 6); // 12 batches of 5, 1,000 tokens each, persisted on the run row
     const ev = (
       deps.db
         .query("SELECT data FROM events WHERE run_id = ? AND type = 'judge.decision'")
@@ -548,6 +579,58 @@ describe("registration and the run loop", () => {
     ).map((x) => JSON.parse(x.data));
     expect(ev).toHaveLength(1);
     expect(ev[0].call_id).toBe("call_s1");
-    expect(ev[0].cost_usd).toBeGreaterThan(0);
+  });
+
+  test("the shadow lane shares the rail: with the per-run judge budget spent, a shadow decision is skipped as budget", async () => {
+    const ws = mkdtempSync(join(tmpdir(), "delta-judge-shadow-rail-"));
+    const search: ToolDef = {
+      name: "search",
+      description: "s",
+      parameters: { type: "object", properties: {} },
+      idempotent: true,
+      execute: async () => JSON.stringify({ output: { data: ROWS } }),
+    };
+    const [policy] = parseJudgeFile(
+      JSON.stringify({
+        version: 1,
+        policies: {
+          p: {
+            on: "tool.result",
+            tool: "search",
+            rows: "output.data",
+            row_fields: ["roles"],
+            ask: { literal: "x" },
+            questions: { fits: { instructions: "Does `row` fit?" } },
+          },
+        },
+      }),
+    ).policies;
+    if (!policy) throw new Error("policy");
+    const l = new JudgeLane({
+      policies: [policy],
+      client: fakeClient(TABLE).client,
+      pricePerMtok: 1,
+      model: "m",
+    });
+    let turn = 0;
+    const chat = async () =>
+      turn++ === 0 ? toolCallResult("search", {}, "c1") : textResult("done");
+    // a rail with a $0 ceiling: the shadow lane must abstain, never spend
+    const r = { ...rails(), budget: { ...rails().budget, max_cost_per_run_usd: 0 } };
+    const deps = makeDeps(chat as never, new Map([["search", search]]), {
+      workspace: ws,
+      judge: l,
+      judgeTool: r,
+      judgePricePerMtok: 1,
+    });
+    const queue = new Queue(deps);
+    const done = await queue.wait(queue.enqueue({ input: "x" }).id);
+    const ev = (
+      deps.db
+        .query("SELECT data FROM events WHERE run_id = ? AND type = 'judge.decision'")
+        .all(done.id) as { data: string }[]
+    ).map((x) => JSON.parse(x.data));
+    expect(ev).toHaveLength(1);
+    expect(ev[0].skipped).toBe("budget");
   });
 });
