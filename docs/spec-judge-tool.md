@@ -115,37 +115,42 @@ result; the agent writes the take. Order-of-events and date arithmetic ("founded
 teaching") stay in code: the seam's deterministic `screen` rules do dates, the judge does the
 semantic half ("this role is a founding role"), and the agent combines the two.
 
-## Recipes: the reusable part
+## Recipes: the reusable part (as built)
 
-A recipe is the tool's arguments minus `source` and `ask`, saved under a name. The agent
-saves one with `judge_save` and runs one with `judge` by naming it:
+A recipe is a saved judgment: `{judge_fields, return_fields?, questions, combine?, threshold,
+return}`, nothing about the source or the ask. One JSON file per name under
+`skills/judge/<name>.json` (name `[a-z0-9][a-z0-9-]{1,48}`, purpose one line, provenance
+stamped by the engine: author run, created, judge model, engine version). The shelf is written
+ONLY by the engine's save path: `skills/judge/` is operator-owned for `write_file`, `move` and
+`delete`, and readable, so the agent can review its own instrument.
 
-```json
-{ "name": "judge", "arguments": { "recipe": "tfa-alumni-founders", "source": {...}, "ask": "..." } }
-```
+No second tool. `judge` gains three optional arguments:
 
-Recipes live in `skills/judge/<name>.json`, one file each, declarative data only (a recipe
-can never grant a permission, name a source, or change provider settings; every use is
-revalidated against the current rails). `judge_save` writes a DRAFT: validated with the
-shared validator, refusing an existing name unless `revise: true`, which writes a new
-revision. A recipe carries `schema_version`, `purpose` (one line, what it selects), the
-`judge_fields`, `questions`, `combine`, `threshold`, the judge model it was written against,
-`author_run`, and a content `hash`. Trust is a separate, operator-owned state: a recipe is
-`draft` until the operator promotes that exact hash (`delta judge promote <name>@<hash>`, or
-`tool.recipes.auto_promote: true` on a bench lane); a revision invalidates the promotion.
-Drafts are usable by the run that wrote them and, when the operator allows
-(`tool.recipes.drafts: "own" | "all" | "none"`), by later runs. Usage counts and selectivity
-live in telemetry (`judge.decision` with `recipe` and `recipe_hash`), never inside the file.
-The `judge` tool description lists at most 12 promoted recipes by name and purpose at boot;
-the rest are discoverable with `judge` `{"list": true}`.
+- `recipe: "<name>"`: the file is the base; every other argument given replaces the recipe's
+  value for that key wholesale (a question set is never deep-merged). What runs is revalidated
+  like any inline call, against the CURRENT rails, so a recipe never grants anything. The result
+  and `judge.decision` carry `recipe`, `recipe_hash`, `recipe_status` (`promoted` | `draft`),
+  `recipe_adapted` (any key overridden) and `effective_hash` (the hash of what actually ran).
+- `save: {name, purpose, revise?}`: after a judgment that decided at least one row (no skip,
+  matched + rejected > 0), the EFFECTIVE normalized definition is written as a draft. An
+  existing name needs `revise: true` and the same author run; a promoted name is reserved; the
+  save's failure rides in the result as `save.error` beside the completed judgment, never
+  costing a second paid run.
+- `list: true`, alone: the shelf as this run may use it: name, purpose, status, usable, own.
 
-`skills/judge/` is protected by the same rail as the fixed operator files for `write_file`,
-`move`, `delete` and delegated code: only `judge_save` writes there. That is the loader
-boundary the draft-versus-promoted distinction depends on.
+Trust is loader admission, in `judge.json`: `tool.recipes: {drafts: "own" | "all" | "none",
+promoted: {"<name>": "<sha256>"}}`. The hash is recomputed on every load from the normalized
+definition (defaults written out, keys sorted recursively, arrays in order); the file carries
+no hash and no claim is trusted. A promoted recipe loads for any run when the hashes match; a
+promoted file whose hash drifted fails CLOSED for everyone (never falls back to draft
+access). A draft loads for its author run (`own`, the default), for every run (`all`) or for
+none. A revision changes the hash and so drops a promotion; promotion is an operator edit.
+Semantic reuse is not prevented (an agent can read a draft and pass its questions inline);
+what the shelf guarantees is which file a name resolves to and who vouched for it.
 
-The self-file may mention a recipe by name ("for tenure screens use `judge tenure-solid`");
-it never carries the questions. That keeps DELTA.md lean and the questions reviewable in
-one place.
+The engine ships no recipes. Aperture seeds its shelf in the bundle and promotes hashes after
+evaluation, not on install. Known limit: delegated code and subagents run outside the
+file-tool guard, like every operator file.
 
 ## Rails (operator-owned, `judge.json`)
 
