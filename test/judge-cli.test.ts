@@ -1,0 +1,101 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+/** `delta judge test` runs the real resolver chain with no network: what the operator reads is
+ * what the daemon would send, the key never appears, and nothing is charged. */
+describe("delta judge test", () => {
+  const dir = mkdtempSync(join(tmpdir(), "judge-cli-"));
+  const judge = {
+    version: 1,
+    policies: {
+      fits: {
+        on: "tool.result",
+        tool: "aperture__fiber_call",
+        rows: ["output.data", "payload.output.data"],
+        row_fields: ["name", "headline"],
+        ask: { from: "run.input", after: 'Q: """', until: '"""', thread: 2 },
+        questions: { fits: { instructions: "Does `row` fit `ask`?" } },
+        mode: "shadow",
+        threshold: { fits: 0.5 },
+        batch: 2,
+        max_rows: 3,
+      },
+    },
+  };
+  const fixture = {
+    tool: "aperture__fiber_call",
+    judge,
+    input:
+      'Q: """founders in London"""\nRouting: private token=sk-abcdefghijklmnopqrstuvwxyz0123456789',
+    prior_inputs: ['Q: """founders in Europe"""\ntoken=x'],
+    result: {
+      payload: {
+        output: {
+          data: [
+            { name: "A", headline: "founder @ x", email: "a@x" },
+            { name: "B", headline: "cto" },
+            { name: "C", headline: "ceo" },
+            { name: "D", headline: "vp" },
+          ],
+        },
+      },
+    },
+  };
+  const path = join(dir, "fx.json");
+  writeFileSync(path, JSON.stringify(fixture));
+
+  async function run(env: Record<string, string>, args = [path]) {
+    const p = Bun.spawn(["bun", "src/index.ts", "judge", "test", ...args], {
+      env: { ...process.env, ...env, DELTA_JUDGE_JSON_B64: "" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, err, code] = await Promise.all([
+      new Response(p.stdout).text(),
+      new Response(p.stderr).text(),
+      p.exited,
+    ]);
+    return { out, err, code };
+  }
+
+  test("prints the ask with its thread, the resolved rows and the exact first request; the key never leaks", async () => {
+    const r = await run({
+      DELTA_JUDGE_KEY: "sk-abcdefghijklmnopqrstuvwxyz0123456789",
+      DELTA_JUDGE_EGRESS: "1",
+    });
+    expect(r.code).toBe(0);
+    expect(r.out).not.toContain("sk-abcdefghijklmnopqrstuvwxyz0123456789");
+    const o = JSON.parse(r.out);
+    expect(o.egress).toBe("authorized");
+    expect(o.key).toBe("set");
+    expect(o.policy).toBe("fits");
+    expect(o.ask).toContain("founders in Europe");
+    expect(o.ask).toContain("Now the user asks: founders in London");
+    expect(o.ask).not.toContain("token");
+    expect(o.rows).toEqual({ resolved: 4, would_judge: 3, capped: 1, batch: 2 });
+    expect(o.requests).toBe(2);
+    expect(o.first_request.state.rows).toEqual([
+      { name: "A", headline: "founder @ x" },
+      { name: "B", headline: "cto" },
+    ]);
+    expect(Object.keys(o.first_request.questions)).toEqual(["fits__0", "fits__1"]);
+    expect(o.first_request.questions.fits__1.instructions).toContain("`rows[1]`");
+    expect(o.outbound.reserve_usd).toBeGreaterThan(0);
+  });
+
+  test("says when the lane would not exist and when nothing matches", async () => {
+    const r = await run({ DELTA_JUDGE_KEY: "", DELTA_JUDGE_EGRESS: "" });
+    const o = JSON.parse(r.out);
+    expect(o.key).toContain("MISSING");
+    expect(o.egress).toContain("OFF");
+    const other = join(dir, "other.json");
+    writeFileSync(other, JSON.stringify({ ...fixture, tool: "read_file" }));
+    const r2 = await run({}, [other]);
+    expect(JSON.parse(r2.out).policy).toContain("none for tool");
+    const bad = await run({}, [join(dir, "missing.json")]);
+    expect(bad.code).toBe(1);
+    expect(bad.err).toContain("cannot read");
+  });
+});

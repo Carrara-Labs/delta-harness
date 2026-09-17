@@ -9,7 +9,7 @@ import { dirname, resolve } from "node:path";
 import cockpitHtml from "../assets/cockpit.html" with { type: "text" };
 import { builtinTools } from "./builtins";
 import { FIXED_OPERATOR_FILES, SELF_FILE } from "./bundle";
-import { cliBundle, cliDev, cliInit, cliSend, cliWatch } from "./cli";
+import { cliBundle, cliDev, cliInit, cliJudgeTest, cliSend, cliWatch } from "./cli";
 import { type Config, devConfigView, loadConfig } from "./config";
 import { openDb } from "./db";
 import { Events } from "./events";
@@ -198,6 +198,9 @@ Usage:
   delta run "<task>"    execute one task and print the answer
   delta bundle apply    re-seed the fixed bundle files (POLICY/vocab/context) from
                         their base64 env — never DELTA.md
+  delta judge test <fixture.json>
+                        dry-run the judge lane on one saved tool result: no network,
+                        prints the ask, rows and the exact first request
   delta --version       print the version
 
 Docs: https://deltaharness.dev`);
@@ -211,6 +214,8 @@ if (process.argv[2] === "watch") process.exit(await cliWatch(process.argv.slice(
 const cfg = loadConfig();
 
 if (process.argv[2] === "bundle") process.exit(await cliBundle(process.argv.slice(3), cfg));
+if (process.argv[2] === "judge" && process.argv[3] === "test")
+  process.exit(await cliJudgeTest(process.argv.slice(4), process.env));
 
 if (process.argv[2] === "run") {
   // Oneshot: fresh in-memory state, one run, answer on stdout, exit code = status.

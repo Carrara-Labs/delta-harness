@@ -388,3 +388,110 @@ Engine delta {{engine.version}} · agent {{agent.id}} · profile {{profile}}
 Current model: {{model}} · now: {{now.iso}} ({{now.tz}})
 Requester (when provided): {{request.city}}, {{request.country}} · IP {{request.ip}}
 `;
+
+/** `delta judge test <fixture.json>`: with no network, print what the judge lane would do for one
+ * tool result under the current `judge.json`: the matched policy, the ask as the judge would read
+ * it (thread included), the rows it resolved, the exact first request that would leave the box,
+ * and the whole-result size and reserve. Fixture: `{tool, input, prior_inputs?, result, judge?}`
+ * where `result` and `judge` are a value or a path; `judge` falls back to `DELTA_JUDGE_JSON_B64`,
+ * then `./judge.json`. Every string is scrubbed like on the daemon (the key, when set, is
+ * registered first). Nothing is charged, nothing is sent. */
+export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Promise<number> {
+  const {
+    outboundChars,
+    parseJudgeFile,
+    policyFor,
+    resolveRows,
+    resolveThreadAsk,
+    buildRequest,
+    JUDGE_DEFAULTS,
+  } = await import("./judge");
+  const { registerSecretValue } = await import("./scrub");
+  const path = argv[0];
+  if (!path || argv.includes("--help")) {
+    console.error(
+      "usage: delta judge test <fixture.json>  (fixture: {tool, input, prior_inputs?, result, judge?})",
+    );
+    return 2;
+  }
+  const load = (v: unknown, what: string): unknown => {
+    if (typeof v !== "string") return v;
+    try {
+      return JSON.parse(readFileSync(resolve(v), "utf8"));
+    } catch (e) {
+      throw new Error(`${what}: cannot read ${v}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+  try {
+    if (env.DELTA_JUDGE_KEY) registerSecretValue("DELTA_JUDGE_KEY", env.DELTA_JUDGE_KEY);
+    const fx = load(path, "fixture") as Record<string, unknown>;
+    const rawJudge =
+      fx.judge !== undefined
+        ? typeof fx.judge === "string"
+          ? readFileSync(resolve(fx.judge), "utf8")
+          : JSON.stringify(fx.judge)
+        : env.DELTA_JUDGE_JSON_B64
+          ? Buffer.from(env.DELTA_JUDGE_JSON_B64, "base64").toString("utf8")
+          : readFileSync(resolve("judge.json"), "utf8");
+    const file = parseJudgeFile(rawJudge);
+    const tool = String(fx.tool ?? "");
+    const price =
+      Number(env.DELTA_JUDGE_PRICE_PER_MTOK) > 0 ? Number(env.DELTA_JUDGE_PRICE_PER_MTOK) : 0.042;
+    const out: Record<string, unknown> = {
+      egress:
+        env.DELTA_JUDGE_EGRESS === "1"
+          ? "authorized"
+          : "OFF (DELTA_JUDGE_EGRESS is not 1: the lane would not exist)",
+      key: env.DELTA_JUDGE_KEY ? "set" : "MISSING (the lane would not exist)",
+      tool_section: file.tool
+        ? { enabled: file.tool.enabled, fields: file.tool.fields, budget: file.tool.budget }
+        : "absent (judge tool not registered)",
+      policies: file.policies.map((p) => `${p.name} on ${p.tool} (${p.mode})`),
+    };
+    const policy = policyFor(file.policies, tool);
+    if (!policy) {
+      out.policy = `none for tool ${JSON.stringify(tool)}: nothing would be judged`;
+      console.log(JSON.stringify(out, null, 2));
+      return 0;
+    }
+    out.policy = policy.name;
+    const prior = Array.isArray(fx.prior_inputs) ? fx.prior_inputs.map(String) : [];
+    const ask = resolveThreadAsk(
+      policy.ask,
+      typeof fx.input === "string" ? fx.input : undefined,
+      prior,
+    );
+    out.ask = ask ?? "ABSTAIN (skipped: no_ask; the marker did not match, or the input was empty)";
+    const result = load(fx.result, "result");
+    const rows = resolveRows(result, policy);
+    if (!ask || !rows) {
+      out.rows = rows
+        ? rows.length
+        : "ABSTAIN (skipped: no rows at " + policy.rows.join(" | ") + ")";
+      console.log(JSON.stringify(out, null, 2));
+      return 0;
+    }
+    const capped = Math.max(0, rows.length - policy.max_rows);
+    const judged = rows.slice(0, policy.max_rows);
+    const chars = outboundChars(policy, ask, judged);
+    out.rows = {
+      resolved: rows.length,
+      would_judge: judged.length,
+      capped,
+      batch: policy.batch ?? JUDGE_DEFAULTS.batch,
+    };
+    out.requests = Math.ceil(judged.length / policy.batch);
+    out.outbound = {
+      chars,
+      reserve_usd: Number(((chars / 3) * (price / 1e6)).toFixed(6)),
+      price_per_mtok: price,
+    };
+    out.threshold = policy.threshold ?? "none (shadow counts nothing)";
+    out.first_request = buildRequest(policy, ask, judged.slice(0, policy.batch));
+    console.log(JSON.stringify(out, null, 2));
+    return 0;
+  } catch (e) {
+    console.error(`judge test: ${e instanceof Error ? e.message : String(e)}`);
+    return 1;
+  }
+}
