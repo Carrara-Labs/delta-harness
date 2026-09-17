@@ -398,23 +398,33 @@ if (!cfg.safeMode) {
   // and appear in the tool directory. A failing server is logged, never fatal.
   // A required-judge rule amends the named tool's schema and strips the judgment before the
   // call reaches the server, on connect and on every reconnect.
+  const bootShelf =
+    deps.judge && deps.judgeTool
+      ? fsRecipeStore(resolve(deps.workspace), deps.judgeTool.recipes, "boot", {
+          model: deps.judge.model,
+          engine: HARNESS_VERSION,
+        })
+      : undefined;
+  // The promoted recipes, named at the call site of a required fetch (read once at boot).
+  const promotedShelf = (() => {
+    try {
+      return (bootShelf?.list() ?? [])
+        .filter((x) => x.status === "promoted")
+        .map((x) => ({ name: x.name, purpose: x.purpose }));
+    } catch {
+      return [];
+    }
+  })();
   const requireJudge = (def: ToolDef): ToolDef => {
     const p = deps.judge?.policyFor(def.name);
-    return p?.require ? withRequiredJudge(def, p) : def;
+    return p?.require ? withRequiredJudge(def, p, promotedShelf) : def;
   };
   for (const [n, def] of [...deps.tools]) deps.tools.set(n, requireJudge(def));
   mcp = new McpRegistry(deps.tools, deps.vault ?? null, requireJudge);
   // Every require rule's default must be usable before the requirement is advertised: on the
   // shelf, matching its pin, valid for the policy's tool. A bad default is a boot error.
-  if (deps.judge && deps.judgeTool && deps.judge.policies.some((p) => p.require))
-    validateRequiredDefaults(
-      deps.judge.policies,
-      deps.judgeTool,
-      fsRecipeStore(resolve(deps.workspace), deps.judgeTool.recipes, "boot", {
-        model: deps.judge.model,
-        engine: HARNESS_VERSION,
-      }),
-    );
+  if (deps.judge && deps.judgeTool && bootShelf && deps.judge.policies.some((p) => p.require))
+    validateRequiredDefaults(deps.judge.policies, deps.judgeTool, bootShelf);
   for (const server of cfg.mcpServers) {
     const r = await mcp.add(server);
     console.log(

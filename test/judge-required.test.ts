@@ -132,6 +132,17 @@ describe("require: the rule", () => {
     expect(String((props.judge as { description: string }).description)).toContain(
       "one yes/no question per rule the ask states",
     );
+    // promoted recipes are named at the call site; the default is not repeated
+    const withShelf = withRequiredJudge(def, p, [
+      { name: "fits", purpose: "generic" },
+      { name: "bdr-sdr", purpose: "junior BDR/SDR: IC seat, tenure via screen, degree year" },
+    ]);
+    const desc = String(
+      (withShelf.parameters as { properties: Record<string, { description: string }> }).properties
+        .judge?.description,
+    );
+    expect(desc).toContain("bdr-sdr (junior BDR/SDR: IC seat, tenure via screen, degree year)");
+    expect(desc).not.toContain("fits (generic)");
     // an operator hint rides at the end of the parameter's description; the engine names no product
     const hinted = withRequiredJudge(
       def,

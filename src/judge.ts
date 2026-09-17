@@ -242,7 +242,14 @@ export function requireApplies(
  * sees it). The run loop validates the judgment fully before this executes; this wrapper is
  * the last line for paths that bypass the loop. Deterministic and ask-independent, so the
  * tool schema hash is stable. */
-export function withRequiredJudge(def: ToolDef, policy: JudgePolicy): ToolDef {
+export function withRequiredJudge(
+  def: ToolDef,
+  policy: JudgePolicy,
+  /** The promoted recipes an operator wants named at the call site (name + purpose, at most
+   * 12), so a per-ask-type judgment can be chosen by name where the fetch is decided. Static
+   * at registration, so the schema hash stays stable. */
+  shelf: readonly { name: string; purpose: string }[] = [],
+): ToolDef {
   const r = policy.require;
   if (!r) return def;
   const params = def.parameters as { properties?: unknown };
@@ -252,9 +259,16 @@ export function withRequiredJudge(def: ToolDef, policy: JudgePolicy): ToolDef {
       `judge.json: policies.${policy.name}: tool ${def.name} already has a "${r.arg}" parameter`,
     );
   const ops = r.when.matches.join(", ");
+  const listed = shelf
+    .filter((x) => x.name !== r.default)
+    .slice(0, 12)
+    .map((x) => `${x.name} (${x.purpose.replace(/\s+/g, " ").slice(0, 120)})`);
+  const shelfText = listed.length
+    ? ` Other tested recipes on the shelf, pick by name when one matches the ask: ${listed.join("; ")}.`
+    : "";
   const judgeSchema = {
     type: "object",
-    description: `REQUIRED when ${r.when.arg} is one of: ${ops}${r.unless ? ` (unless ${r.unless.arg} <= ${r.unless.lte})` : ""}. The judgment applied to every row that comes back, before you read them. {"recipe": "${r.default}"} is the operator's tested generic question; it does not know THIS ask's rules, so add one yes/no question per rule the ask states (a tenure limit, a required title or tier, a degree year, an exclusion) as "questions" ({id: {instructions}} about \`row\`; 1 to 8, one property each, literal, no arithmetic; they are ADDED to the recipe's question, all must be yes, unless "replace": true) then use _judge to skip reviewing the rows it rejects (they stay in the result, unread). "threshold" and "judge_fields" adapt it too. The result carries _judge with matched / rejected / unknown row indices.${r.hint ? ` ${r.hint}` : ""}`,
+    description: `REQUIRED when ${r.when.arg} is one of: ${ops}${r.unless ? ` (unless ${r.unless.arg} <= ${r.unless.lte})` : ""}. The judgment applied to every row that comes back, before you read them. {"recipe": "${r.default}"} is the operator's tested generic question; it does not know THIS ask's rules, so add one yes/no question per rule the ask states (a tenure limit, a required title or tier, a degree year, an exclusion) as "questions" ({id: {instructions}} about \`row\`; 1 to 8, one property each, literal, no arithmetic; they are ADDED to the recipe's question, all must be yes, unless "replace": true) then use _judge to skip reviewing the rows it rejects (they stay in the result, unread). "threshold" and "judge_fields" adapt it too. The result carries _judge with matched / rejected / unknown row indices.${shelfText}${r.hint ? ` ${r.hint}` : ""}`,
     properties: {
       recipe: { type: "string", description: "a shelf recipe name" },
       questions: { type: "object", description: "id: {instructions, criteria?}" },
@@ -669,19 +683,20 @@ const presentIn = (proj: Record<string, unknown>, f: string) => {
   const v = proj[key];
   return !(v === null || v === "" || (Array.isArray(v) && v.length === 0));
 };
-/** Evidence was LOST in projection: clipped, or the field and everything after it dropped by
- * the row cap. Different from a field this tier never carries. */
+/** Evidence was LOST in projection: the field is there but CLIPPED, so its visible part may hide
+ * the very thing asked about. A field dropped whole by the row cap is absent to the judge exactly
+ * like a field this tier never carries (a named question still needs it; an unnamed one reads
+ * what is there): a rich bulk row must not become unknown because its tail did not fit. */
 const lostIn = (proj: Record<string, unknown>, f: string) =>
-  ((proj[CLIPPED_KEY] as string[] | undefined) ?? []).includes(f) ||
-  (proj[TRUNCATED_KEY] === true && !Object.hasOwn(proj, safeKey(f)));
+  ((proj[CLIPPED_KEY] as string[] | undefined) ?? []).includes(f);
 
 export type Verdict = { verdict: "match" | "reject" | "unknown"; missing: string[] };
 
 /** THE verdict rule, shared by the standalone tool, tag mode and the required-fetch path. A
  * question that names fields needs every one of them whole. A question that names none reads
  * the whole row: it is undecided when the row carries no judged field at all, or when ANY
- * judged field was LOST in projection (clipped, or dropped by the row cap), because the lost
- * part may hold exactly the evidence asked about; a field this tier never carries is not lost.
+ * judged field was CLIPPED in projection, because the cut part may hold exactly the evidence
+ * asked about; a field this tier never carries, or one the row cap dropped whole, is not lost.
  * `all` matches when every gated question is yes and none is undecided, rejects on any decided
  * no; `any` matches on one yes, rejects only when every gated question is a decided no.
  * Undecided = unknown, never a no. */
@@ -717,7 +732,9 @@ export function classifyRow(
   return { verdict, missing };
 }
 
-export type TagOutcome = { text: string } | { reason: "nothing" | "shape" | "cap" };
+export type TagOutcome =
+  | { text: string; counts: { matched: number; rejected: number; unknown: number } }
+  | { reason: "nothing" | "shape" | "cap" };
 
 /** `maxChars` bounds the head (what a cap keeps); `maxTotal` bounds the whole tagged result:
  * a page the producer sized to sit just under the result cap must not be pushed over it by the
@@ -784,7 +801,10 @@ export function tagResult(
   const empty = rest.trim() === "}";
   const text = `${result.slice(0, open + 1)}"_judge":${blockText}${empty ? "" : ","}${rest}`;
   if (text.length > maxTotal) return { reason: "cap" };
-  return { text };
+  return {
+    text,
+    counts: { matched: matched.length, rejected: rejected.length, unknown: unknown.length },
+  };
 }
 
 // --- the wire ---

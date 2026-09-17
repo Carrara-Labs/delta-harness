@@ -2106,7 +2106,16 @@ async function execCall(
         );
         if ("text" in tag) result = tag.text;
         recordDecision(decision, {
-          ...("text" in tag ? { tagged: true } : { tagged: false, tag_reason: tag.reason }),
+          // The block's own verdict counts (the classifier over every question), which the shadow
+          // counter rows_would_filter (below EVERY threshold) does not reflect.
+          ...("text" in tag
+            ? {
+                tagged: true,
+                tag_matched: tag.counts.matched,
+                tag_rejected: tag.counts.rejected,
+                tag_unknown: tag.counts.unknown,
+              }
+            : { tagged: false, tag_reason: tag.reason }),
           ...(perCall
             ? {
                 origin: "require",

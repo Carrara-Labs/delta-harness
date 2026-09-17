@@ -216,6 +216,7 @@ describe("state assembly", () => {
       ' {"output": {"data": [{"a":1e2,"b":"\\u00e9"},{"9":1}], "next": 12345678901234567890}} ';
     const o = tagResult(awkward, policy, d);
     expect("text" in o).toBe(true);
+    expect("text" in o && o.counts).toEqual({ matched: 0, rejected: 0, unknown: 4 });
     const out = "text" in o ? o.text : undefined;
     // the original bytes survive verbatim after the spliced block
     const cut = out!.indexOf(",");
@@ -309,11 +310,19 @@ describe("state assembly", () => {
     expect(eb.unknown).toEqual([1]);
     // an unnamed question over a row whose judged field was CLIPPED or cap-dropped is unknown
     // (the lost part may hold the evidence); a field this tier never carries is not lost
-    const long = "x".repeat(2_000);
-    const clippedRows = `{"output":{"data":[{"headline":"PM","roles":${JSON.stringify(Array.from({ length: 40 }, () => long))}},{"headline":"PM"}]}}`;
+    // clipped: 40 short items cut to the 20 the projection keeps (the row still fits)
+    const many = Array.from({ length: 40 }, (_, i) => `role ${i}`);
+    const clippedRows = `{"output":{"data":[{"headline":"PM","roles":${JSON.stringify(many)}},{"headline":"PM"}]}}`;
     const cb = JSON.parse((tagResult(clippedRows, policy, ev) as { text: string }).text)._judge;
     expect(cb.unknown).toEqual([0]);
     expect(cb.matched).toEqual([1]);
+    // dropped whole by the row cap: one field too large to fit is absent to the judge, decided
+    // 25 items of 300 chars: bounded to 20 they still overflow the row, so the field is dropped
+    const oversize = Array.from({ length: 25 }, () => "y".repeat(300));
+    const droppedRows = `{"output":{"data":[{"headline":"PM","roles":${JSON.stringify(oversize)}},{"headline":"PM"}]}}`;
+    const db = JSON.parse((tagResult(droppedRows, policy, ev) as { text: string }).text)._judge;
+    expect(db.unknown).toEqual([]);
+    expect(db.matched).toEqual([0, 1]);
     // the block must survive a cap whole: too many rows for the bound, nothing is tagged
     const big = {
       ...d,
@@ -1214,6 +1223,7 @@ describe("run-loop integration", () => {
     expect(ev.map((e) => e.type)).toEqual(["judge.call", "judge.decision", "tool.result"]);
     expect(ev[1]?.data.mode).toBe("tag");
     expect(ev[1]?.data.tagged).toBe(true);
+    expect(ev[1]?.data).toMatchObject({ tag_matched: 1, tag_rejected: 1, tag_unknown: 0 });
   });
 
   test("a replayed journal row (crash after execution) is never re-judged; an unmatched tool is never judged", async () => {
