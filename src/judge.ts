@@ -74,8 +74,9 @@ export type JudgePolicy = {
   row_fields: string[];
   ask: JudgeAsk;
   questions: Record<string, JudgeQuestion>;
-  /** Slice 1 accepts only `shadow`; the key exists so the file shape is stable for later modes. */
-  mode: "shadow";
+  /** `shadow`: score and record, the result untouched. `tag`: the same judgment, and its verdict
+   * is spliced into the result's head before the model reads it (rows untouched, indices only). */
+  mode: "shadow" | "tag";
   /** Per question, in (0,1). In shadow it only counts `rows_would_filter`. Never empty. */
   threshold?: Record<string, number>;
   /** Rows per request (1..20). Small batches limit cross-row contamination by a hostile row. */
@@ -370,7 +371,8 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
       ...(q.criteria ? { criteria: q.criteria as JudgeQuestion["criteria"] } : {}),
     };
   }
-  if (v.mode !== undefined && v.mode !== "shadow") throw at("mode must be shadow in this slice");
+  if (v.mode !== undefined && v.mode !== "shadow" && v.mode !== "tag")
+    throw at("mode must be shadow or tag");
   let threshold: Record<string, number> | undefined;
   if (v.threshold !== undefined) {
     if (!isObj(v.threshold)) throw at("threshold must be an object");
@@ -389,6 +391,8 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
   const maxRows = v.max_rows ?? JUDGE_DEFAULTS.max_rows;
   if (!Number.isInteger(maxRows) || (maxRows as number) < 1 || (maxRows as number) > ROWS_MAX)
     throw at(`max_rows must be an integer 1..${ROWS_MAX}`);
+  if (v.mode === "tag" && !threshold)
+    throw at("mode tag needs a threshold (what counts as a match)");
   return {
     name,
     on: "tool.result",
@@ -400,7 +404,7 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     row_fields: v.row_fields as string[],
     ask,
     questions,
-    mode: "shadow",
+    mode: (v.mode ?? "shadow") as "shadow" | "tag",
     ...(threshold ? { threshold } : {}),
     batch: batch as number,
     max_rows: maxRows as number,
@@ -512,6 +516,51 @@ export function resolveThreadAsk(
   while (lines.length && head.length + lines.join("\n").length + tail.length > THREAD_ASK_CHARS)
     lines = lines.slice(1).map((l, i) => l.replace(/^\d+\. /, `${i + 1}. `));
   return lines.length ? `${head}${lines.join("\n")}${tail}` : current;
+}
+
+/** Tag mode: the verdict spliced into the HEAD of the original result string, right after its
+ * opening brace, as a `_judge` key. A splice, never a re-serialization: every original byte of
+ * the result survives (key order, number spelling, escapes), the rows stay where they were, and
+ * the block names rows by index only. Refused (undefined) when the result is not one JSON
+ * object, when it already carries `_judge`, or when the decision judged nothing. */
+export function tagResult(result: string, policy: JudgePolicy, d: Decision): string | undefined {
+  if (d.rows_judged === 0 || d.rows_in === 0) return undefined;
+  const open = result.indexOf("{");
+  if (open < 0 || result.slice(0, open).trim() !== "" || !result.trimEnd().endsWith("}"))
+    return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(result);
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+  if (Object.hasOwn(parsed, "_judge")) return undefined;
+  const key = policy.threshold ? Object.keys(policy.threshold)[0] : undefined;
+  const th = key ? (policy.threshold?.[key] ?? 0) : 0;
+  const matched: number[] = [];
+  const rejected: number[] = [];
+  const scored = new Set<number>();
+  for (const [i, p] of d.scores) {
+    scored.add(i);
+    (p >= th ? matched : rejected).push(i);
+  }
+  const unknown: number[] = [];
+  for (let i = 0; i < d.rows_in; i++) if (!scored.has(i)) unknown.push(i);
+  const block = {
+    mode: "tag",
+    policy: policy.name,
+    question: key,
+    threshold: th,
+    rows: d.rows_in,
+    matched,
+    rejected,
+    unknown,
+    note: "Verdict per row index (0-based) of the row list in this result, from a literal judge reading the row against the ask: matched = probably fits, rejected = probably not, unknown = not judged (missing evidence, capped, or a judge error). The rows are untouched below. Read the matched rows; read an unknown row yourself; rejected rows stay available.",
+  };
+  const rest = result.slice(open + 1);
+  const empty = rest.trim() === "}";
+  return `${result.slice(0, open + 1)}"_judge":${JSON.stringify(block)}${empty ? "" : ","}${rest}`;
 }
 
 // --- the wire ---
@@ -899,7 +948,7 @@ export type JudgeLaneConfig = {
 
 export type Decision = {
   policy: string;
-  mode: "shadow";
+  mode: "shadow" | "tag";
   tool: string;
   call_id: string;
   rows_in: number;
@@ -1033,7 +1082,7 @@ export class JudgeLane {
     };
     const d: Decision = {
       policy: policy.name,
-      mode: "shadow",
+      mode: policy.mode,
       tool: policy.tool,
       call_id: input.callId,
       rows_in: 0,
@@ -1156,7 +1205,7 @@ export class JudgeLane {
           }
           emit({
             policy: policy.name,
-            mode: "shadow",
+            mode: policy.mode,
             rows: slice.length,
             latency_ms: r.latencyMs,
             status: "error",
@@ -1174,7 +1223,7 @@ export class JudgeLane {
         d.model = r.model;
         emit({
           policy: policy.name,
-          mode: "shadow",
+          mode: policy.mode,
           rows: slice.length,
           latency_ms: r.latencyMs,
           status: "ok",

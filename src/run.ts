@@ -17,6 +17,7 @@ import { listArtifacts, readArtifact, readTodo, searchHistory, writeTodo } from 
 import { type Events, emitUtilityCall, type Spine } from "./events";
 import { expandImageMarkers } from "./files";
 import { hydrate, type RecalledMemory, recallAgentMemory } from "./hydrate";
+import type { Decision } from "./judge";
 import {
   type JudgeLane,
   type JudgeToolRails,
@@ -25,6 +26,7 @@ import {
   outboundChars,
   resolveRows,
   resolveThreadAsk,
+  tagResult,
 } from "./judge";
 import { fsRecipeStore } from "./judge-recipes";
 import { runJudgeTool } from "./judge-tool";
@@ -1852,6 +1854,84 @@ async function execCall(
   let result: string;
   /** The redacted pre-cap result the judge lane scores, once the checkpoint is durable. */
   let preCapForJudge: string | undefined;
+  // The judge lane: score the rows of this result against the run's ask. Shadow runs AFTER the
+  // checkpoint (the tool outcome is durable and a restart replays it without re-judging) and
+  // records the decision; tag runs BEFORE the cap and the checkpoint so its verdict is in the
+  // bytes the model reads and in the journal (a replayed row is already tagged, never re-judged).
+  // Never on a replayed journal row, never throwing into the turn. Billed through `usage` like a
+  // utility call so the cost ceiling sees it; tokens deliberately NOT counted (a judge call reads
+  // the result, it is not model context).
+  const judgePolicy = deps.judge?.policyFor(name);
+  const runJudge = async (): Promise<Decision | undefined> => {
+    if (!deps.judge || !judgePolicy || preCapForJudge === undefined) return undefined;
+
+    // Admission through the run's shared rail: an upper bound on the state (the result itself)
+    // plus the questions, or the lane abstains for this result.
+    const priorInputs = "literal" in judgePolicy.ask ? [] : (ctx.judgePriorInputs?.() ?? []);
+    const shadowEstimate = (() => {
+      try {
+        const parsed = JSON.parse(preCapForJudge);
+        const rows = resolveRows(parsed, judgePolicy);
+        const ask = resolveThreadAsk(judgePolicy.ask, runInputOf(run), priorInputs);
+        if (!rows || ask === undefined || !kindMatches(judgePolicy, parsed)) return 0; // judge() will skip shape / no_ask / kind
+        return (
+          (outboundChars(
+            judgePolicy,
+            ask,
+            liveRows(judgePolicy, rows.slice(0, judgePolicy.max_rows)).map(
+              (i) => rows[i] as Record<string, unknown>,
+            ),
+          ) /
+            3) *
+          ((deps.judgePricePerMtok ?? 0) / 1e6)
+        );
+      } catch {
+        return 0;
+      }
+    })();
+    const granted = ctx.judgeRail ? ctx.judgeRail.reserve(shadowEstimate) : shadowEstimate;
+    if (ctx.judgeRail && granted < shadowEstimate) {
+      events.emit("judge.decision", spine, {
+        policy: judgePolicy.name,
+        mode: judgePolicy.mode,
+        tool: name,
+        call_id: call.id,
+        skipped: "budget",
+        rows_in: 0,
+      });
+      return undefined;
+    }
+    try {
+      const decision = await deps.judge.judge(
+        judgePolicy,
+        {
+          result: preCapForJudge,
+          runInput: runInputOf(run),
+          priorInputs,
+          callId: call.id,
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+        },
+        (attrs) => events.emit("judge.call", spine, attrs),
+      );
+      ctx.judgeRail?.settle(granted, decision.charged_usd);
+      return decision;
+    } catch (e) {
+      ctx.judgeRail?.settle(granted, granted);
+      events.emit("judge.decision", spine, {
+        policy: judgePolicy.name,
+        mode: judgePolicy.mode,
+        tool: name,
+        call_id: call.id,
+        skipped: "error",
+        "error.message": String(e).slice(0, 200),
+      });
+      return undefined;
+    }
+  };
+  const recordDecision = (decision: Decision, extra: Record<string, unknown> = {}) => {
+    const { scores, row_scores: _rowScores, ...rest } = decision;
+    events.emit("judge.decision", spine, { ...rest, ...extra, scores: JSON.stringify(scores) });
+  };
   /** The arguments as PARSED for execution, so the commit-time elision never parses twice. */
   let executedArgs: Record<string, unknown> | undefined;
   if (journal?.status === "done") {
@@ -1954,6 +2034,15 @@ async function execCall(
         ? { gap: selfCapGap(result) }
         : {}),
     });
+    // Tag mode: judge now, splice the verdict into the head of the result, then cap as usual.
+    if (judgePolicy?.mode === "tag") {
+      const decision = await runJudge();
+      if (decision) {
+        const tagged = tagResult(result, judgePolicy, decision);
+        if (tagged !== undefined) result = tagged;
+        recordDecision(decision, { tagged: tagged !== undefined });
+      }
+    }
     // Cap oversized output at the source — it's persisted AND re-sent every turn, and a single
     // giant payload is the top cause of a mid-run context-window overflow. Spill keeps it re-readable.
     result = await capAndSpill(
@@ -1998,76 +2087,9 @@ async function execCall(
     insertMessage(db, run, { role: "tool", tool_call_id: call.id, content: result });
     persistActive(); // tool activations commit atomically with the result
   })();
-  // The judge lane (shadow): score the rows of this result against the run's ask and record the
-  // decision. AFTER the checkpoint (the tool outcome is durable and a restart replays it without
-  // re-judging), never on a replayed journal row, never throwing into the turn. Billed through
-  // `usage` like a utility call so the cost ceiling sees it; tokens deliberately NOT counted (a
-  // judge call reads the result, it is not model context). A restart mid-judging loses only the
-  // judge's own charge, which shadow accepts.
-  const judgePolicy = deps.judge?.policyFor(name);
-  if (deps.judge && judgePolicy && preCapForJudge !== undefined) {
-    // Admission through the run's shared rail: an upper bound on the state (the result itself)
-    // plus the questions, or the lane abstains for this result.
-    const priorInputs = "literal" in judgePolicy.ask ? [] : (ctx.judgePriorInputs?.() ?? []);
-    const shadowEstimate = (() => {
-      try {
-        const parsed = JSON.parse(preCapForJudge);
-        const rows = resolveRows(parsed, judgePolicy);
-        const ask = resolveThreadAsk(judgePolicy.ask, runInputOf(run), priorInputs);
-        if (!rows || ask === undefined || !kindMatches(judgePolicy, parsed)) return 0; // judge() will skip shape / no_ask / kind
-        return (
-          (outboundChars(
-            judgePolicy,
-            ask,
-            liveRows(judgePolicy, rows.slice(0, judgePolicy.max_rows)).map(
-              (i) => rows[i] as Record<string, unknown>,
-            ),
-          ) /
-            3) *
-          ((deps.judgePricePerMtok ?? 0) / 1e6)
-        );
-      } catch {
-        return 0;
-      }
-    })();
-    const granted = ctx.judgeRail ? ctx.judgeRail.reserve(shadowEstimate) : shadowEstimate;
-    if (ctx.judgeRail && granted < shadowEstimate) {
-      events.emit("judge.decision", spine, {
-        policy: judgePolicy.name,
-        mode: "shadow",
-        tool: name,
-        call_id: call.id,
-        skipped: "budget",
-        rows_in: 0,
-      });
-      return;
-    }
-    try {
-      const decision = await deps.judge.judge(
-        judgePolicy,
-        {
-          result: preCapForJudge,
-          runInput: runInputOf(run),
-          priorInputs,
-          callId: call.id,
-          ...(ctx.signal ? { signal: ctx.signal } : {}),
-        },
-        (attrs) => events.emit("judge.call", spine, attrs),
-      );
-      ctx.judgeRail?.settle(granted, decision.charged_usd);
-      const { scores, row_scores: _rowScores, ...rest } = decision;
-      events.emit("judge.decision", spine, { ...rest, scores: JSON.stringify(scores) });
-    } catch (e) {
-      ctx.judgeRail?.settle(granted, granted);
-      events.emit("judge.decision", spine, {
-        policy: judgePolicy.name,
-        mode: "shadow",
-        tool: name,
-        call_id: call.id,
-        skipped: "error",
-        "error.message": String(e).slice(0, 200),
-      });
-    }
+  if (judgePolicy && judgePolicy.mode !== "tag") {
+    const decision = await runJudge();
+    if (decision) recordDecision(decision);
   }
   // H6 shadow: count exact repeats (same tool, same executed arguments, same result). The failure
   // this watches for is a compaction summary that erased "already tried", after which the model

@@ -119,7 +119,20 @@ Fields:
 - `questions`: Noul only in this slice (a probability that a statement is true), identifiers
   as keys, `instructions` up to 2,000 chars, optional `criteria` `{true, false}`. `` `row` ``
   in an instruction is rewritten to `` `rows[i]` `` per row.
-- `mode`: `shadow` only in this slice.
+- `mode`: `shadow` (score and record, the result untouched) or `tag` (the same judgment, and
+  its verdict spliced into the HEAD of the result before the model reads it). Tag needs a
+  `threshold`. The splice is lossless: `"_judge": {...},` is inserted right after the result's
+  opening brace, every original byte survives (no re-serialization), the rows stay where they
+  were, and the block names rows by 0-based index only: `matched`, `rejected`, `unknown` (not
+  judged: missing evidence, capped, deadline), plus the question, the threshold and a one-line
+  note telling the model to read the matched rows and any unknown row itself. A result that is
+  not one JSON object, or already carries `_judge`, is left untouched (`tagged: false` on the
+  decision). Tag runs BEFORE the cap and the checkpoint, so the journal row holds the tagged
+  bytes and a replayed row is never re-judged; the judge's bounded latency (8 s deadline)
+  therefore sits inside the tool phase. Why tag exists: with the tool offered three ways (a
+  policy hint, a per-page cue, a one-call default recipe) across eleven bench steps the agent
+  never chose to screen a page it already had in context; tag delivers the screen without a
+  choice, and the agent-designed layer becomes "add a question when the ask needs one".
 - `threshold`: per question, in (0,1). In shadow it only counts `rows_would_filter` (rows
   below EVERY thresholded question). An empty object is treated as absent.
 - `batch`: rows per request, 1 to 20, default 5 (small batches limit what a hostile row can

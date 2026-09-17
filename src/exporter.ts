@@ -107,6 +107,7 @@ const SAFE_ATTRS = new Set([
   "rows_empty",
   "recipe_status",
   "recipe_adapted",
+  "tagged",
   "rows_would_filter",
   "rows_capped",
   "skipped",

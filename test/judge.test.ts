@@ -16,8 +16,10 @@ import { Events } from "../src/events";
 import { Exporter } from "../src/exporter";
 import {
   buildRequest,
+  type Decision,
   getPath,
   JudgeLane,
+  type JudgePolicy,
   type JudgeResult,
   makeJudgeClient,
   noulOf,
@@ -26,6 +28,7 @@ import {
   qid,
   resolveAsk,
   resolveRows,
+  tagResult,
 } from "../src/judge";
 import { Queue } from "../src/queue";
 import { registerSecretValue, resetSecretRegistry } from "../src/scrub";
@@ -197,6 +200,44 @@ describe("state assembly", () => {
     expect(resolveRows({ data: [[1, 2]], data_columns: ["a", "b"] }, p)).toEqual([{ a: 1, b: 2 }]);
   });
 
+  test("tagResult splices the verdict into the head of the original bytes, indices only; refuses what it cannot tag losslessly", () => {
+    const policy = { ...policy1(), mode: "tag" as const };
+    const d = {
+      ...decisionStub(policy),
+      rows_in: 4,
+      rows_judged: 3,
+      scores: [
+        [0, 0.9],
+        [1, 0.2],
+        [3, 0.5],
+      ] as [number, number][],
+    };
+    const awkward =
+      ' {"output": {"data": [{"a":1e2,"b":"\\u00e9"},{"9":1}], "next": 12345678901234567890}} ';
+    const out = tagResult(awkward, policy, d);
+    expect(out).toBeDefined();
+    // the original bytes survive verbatim after the spliced block
+    const cut = out!.indexOf(",");
+    expect(out!.startsWith(' {"_judge":')).toBe(true);
+    expect(out!.slice(out!.indexOf('"output"'))).toBe(awkward.slice(awkward.indexOf('"output"')));
+    const parsed = JSON.parse(out!);
+    expect(parsed._judge.matched).toEqual([0, 3]);
+    expect(parsed._judge.rejected).toEqual([1]);
+    expect(parsed._judge.unknown).toEqual([2]);
+    expect(parsed._judge.threshold).toBe(0.3);
+    expect(parsed.output.next).toBe(12345678901234567000); // the number itself untouched in the text
+    expect(out!).toContain("12345678901234567890");
+    expect(cut).toBeGreaterThan(0);
+    // empty object, array, already tagged, not JSON, nothing judged
+    expect(tagResult("{}", policy, d)).toBe(
+      `{"_judge":${JSON.stringify(JSON.parse(tagResult("{}", policy, d)!)._judge)}}`,
+    );
+    expect(tagResult("[1,2]", policy, d)).toBeUndefined();
+    expect(tagResult('{"_judge":1,"x":2}', policy, d)).toBeUndefined();
+    expect(tagResult("{not json", policy, d)).toBeUndefined();
+    expect(tagResult('{"x":1}', policy, { ...d, rows_judged: 0 })).toBeUndefined();
+  });
+
   test("getPath walks own properties and indices only", () => {
     const o = { output: { data: [{ a: 1 }, { a: 2 }] } };
     expect(getPath(o, "output.data[1].a")).toBe(2);
@@ -287,6 +328,13 @@ describe("state assembly", () => {
       parseJudgeFile(withRows({ ask: { from: "run.input", after: "Q:", thread: 2 } })),
     ).toThrow("ask.thread needs ask.until");
     expect(() => parseJudgeFile(withRows({ bulk: 7 }))).toThrow("bulk must be a dot path");
+    expect(() => parseJudgeFile(withRows({ mode: "filter" }))).toThrow(
+      "mode must be shadow or tag",
+    );
+    expect(() => parseJudgeFile(withRows({ mode: "tag", threshold: undefined }))).toThrow(
+      "mode tag needs a threshold",
+    );
+    expect(parseJudgeFile(withRows({ mode: "tag" })).policies[0]?.mode).toBe("tag");
     expect(() => parseJudgeFile(withRows({ kind: "person" }))).toThrow("kind must be");
     expect(() =>
       parseJudgeFile(withRows({ kind: { path: "payload._rows_kind", is: "a b" } })),
@@ -522,6 +570,26 @@ const policy1 = () => {
   return p;
 };
 const result = (rows: unknown[]) => JSON.stringify({ output: { data: rows, next: 2 } });
+const decisionStub = (p: JudgePolicy): Decision => ({
+  policy: p.name,
+  mode: p.mode,
+  tool: p.tool,
+  call_id: "c",
+  rows_in: 0,
+  rows_judged: 0,
+  rows_abstained: 0,
+  rows_empty: 0,
+  rows_capped: 0,
+  rows_would_filter: 0,
+  scores: [],
+  row_scores: [],
+  calls: 0,
+  cost_usd: 0,
+  charged_usd: 0,
+  input_tokens: 0,
+  latency_ms: 0,
+  model: "m",
+});
 const rowsN = (n: number) => Array.from({ length: n }, (_, i) => ({ headline: `h${i}` }));
 
 describe("JudgeLane.judge (shadow)", () => {
@@ -994,6 +1062,57 @@ describe("run-loop integration", () => {
     const usage = JSON.parse(done.usage ?? "{}");
     expect(usage.costUsd).toBeGreaterThanOrEqual(0.1);
     expect(usage.costUsd).toBeLessThan(0.2);
+  });
+
+  test("tag: the verdict is in the bytes the model reads and in the journal, judged before the checkpoint, rows untouched", async () => {
+    const ws = mkdtempSync(join(tmpdir(), "delta-judge-tag-"));
+    let turn = 0;
+    let seen = "";
+    const chat = async (req: { messages: { role: string; content?: string }[] }) => {
+      if (turn++ === 0) return toolCallResult("search", {}, "call_t1");
+      seen = String(req.messages.find((m) => m.role === "tool")?.content ?? "");
+      return textResult("done");
+    };
+    const { client } = fakeClient((r) => (String(r.headline).startsWith("PM") ? 0.8 : 0.2));
+    const tagPolicy = { ...policy1(), mode: "tag" as const };
+    const judge = new JudgeLane({ policies: [tagPolicy], client, pricePerMtok: 1_000, model: "m" });
+    const deps = makeDeps(chat as never, new Map([["search", search(payload)]]), {
+      workspace: ws,
+      judge,
+    });
+    const queue = new Queue(deps);
+    const done = await queue.wait(queue.enqueue({ input: "QUESTION: find PMs in Paris" }).id);
+    expect(done.status).toBe("done");
+    const toolRows = (
+      deps.db.query("SELECT msg FROM messages WHERE run_id = ?").all(done.id) as { msg: string }[]
+    )
+      .map((r) => JSON.parse(r.msg))
+      .filter((m) => m.role === "tool");
+    const content = toolRows[0].content as string;
+    expect(content.startsWith('{"_judge":')).toBe(true);
+    expect(content.slice(content.indexOf('"output"'))).toBe(
+      payload.slice(payload.indexOf('"output"')),
+    );
+    const block = JSON.parse(content)._judge;
+    expect(block.matched).toEqual([0]);
+    expect(block.rejected).toEqual([1]);
+    expect(block.unknown).toEqual([]);
+    // the model read exactly the tagged bytes; the journal holds the same bytes (a replay is already tagged)
+    expect(seen).toBe(content);
+    const journal = deps.db
+      .query("SELECT result FROM journal WHERE run_id = ? AND call_id = 'call_t1'")
+      .get(done.id) as { result: string };
+    expect(journal.result).toBe(content);
+    const ev = (
+      deps.db
+        .query(
+          "SELECT type, data FROM events WHERE run_id = ? AND type IN ('tool.result','judge.call','judge.decision') ORDER BY id",
+        )
+        .all(done.id) as { type: string; data: string }[]
+    ).map((r) => ({ type: r.type, data: JSON.parse(r.data) }));
+    expect(ev.map((e) => e.type)).toEqual(["judge.call", "judge.decision", "tool.result"]);
+    expect(ev[1]?.data.mode).toBe("tag");
+    expect(ev[1]?.data.tagged).toBe(true);
   });
 
   test("a replayed journal row (crash after execution) is never re-judged; an unmatched tool is never judged", async () => {
