@@ -5,13 +5,18 @@
 // cancellation, concurrency, cooldown) and the OPERATOR's rails from judge.json (`tool`): whether
 // the tool exists, which fields may be judged or returned per source, the per-run spend.
 //
-// Two invariants on top of the lane's: a source is an engine-issued handle (a call id of THIS run,
-// or inline rows), never a path; and missing evidence is UNKNOWN, never a no (a gating question
-// over a field a row does not carry makes that row `unknown`, returned in its own list).
+// Invariants on top of the lane's:
+//  · A source is an engine-issued handle (a call id of THIS run, resolved by the engine to the
+//    complete result, spilled or not; or inline rows), never a path.
+//  · Field authorization is decided by the RESOLVED source tool, never by a name the agent typed.
+//  · Missing or truncated evidence is UNKNOWN, never a no: a gating question is undecided for a
+//    row unless every field it depends on reached the judge; present evidence decides first.
+//  · Spend is RESERVED against the per-run rail before dispatch and reconciled after, shared with
+//    the shadow lane and restored across a resume, so concurrent calls cannot each read the full
+//    remainder and a restart cannot re-bill.
 
 import {
   type Decision,
-  getPath,
   type JudgeLane,
   type JudgePolicy,
   type JudgeQuestion,
@@ -23,10 +28,17 @@ import {
 
 const INLINE_MAX = 200;
 const RETURN_ROW_CHARS = 1_200;
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  !!v && typeof v === "object" && !Array.isArray(v);
+const isPath = (s: unknown): s is string =>
+  typeof s === "string" &&
+  /^[A-Za-z_][\w-]*(\[\d+\])*(\.[A-Za-z_][\w-]*(\[\d+\])*)*$/.test(s) &&
+  !/(^|\.)(__proto__|constructor|prototype)(\.|\[|$)/.test(s);
+const own = (o: object, k: string) => Object.hasOwn(o, k);
 
 export type JudgeToolArgs = {
-  source: { call_id?: string; rows?: unknown };
-  /** Which tool produced the rows (names the operator's field list); required with call_id. */
+  source: { call_id?: string; rows?: Record<string, unknown>[] };
+  /** Names the operator's field list for INLINE rows; ignored for call_id (the journal decides). */
   tool?: string;
   ask: string;
   judge_fields: string[];
@@ -40,26 +52,22 @@ export type JudgeToolArgs = {
 export type JudgeToolEnv = {
   lane: JudgeLane;
   rails: JudgeToolRails;
-  /** The journaled result of a tool call of THIS run, or null. */
+  /** The COMPLETE result of a tool call of THIS run (the engine resolves a spilled result from
+   * its own metadata), or null. */
   callResult: (callId: string) => { tool: string; result: string } | null;
-  /** Dollars this run has already spent on the judge (tool + shadow). */
-  spentUsd: () => number;
-  charge: (usd: number) => void;
+  /** Reserve `usd` against the per-run rail; returns the amount granted (0 = none). The caller
+   * settles with `settle(granted, actual)`. Shared with the shadow lane, durable across resume. */
+  reserve: (usd: number) => number;
+  settle: (granted: number, actual: number) => void;
   emitCall: (attrs: Record<string, unknown>) => void;
   emitDecision: (attrs: Record<string, unknown>) => void;
   signal?: AbortSignal;
-  runInput?: string;
+  /** Price per million input tokens, for the reservation estimate. */
+  pricePerMtok: number;
 };
 
-const isObj = (v: unknown): v is Record<string, unknown> =>
-  !!v && typeof v === "object" && !Array.isArray(v);
-const isPath = (s: unknown): s is string =>
-  typeof s === "string" &&
-  /^[A-Za-z_][\w-]*(\[\d+\])*(\.[A-Za-z_][\w-]*(\[\d+\])*)*$/.test(s) &&
-  !/(^|\.)(__proto__|constructor|prototype)(\.|\[|$)/.test(s);
-
-/** Validate the agent's arguments against the rails. Throws a plain-English message the agent can
- * act on (it becomes the tool error). */
+/** Validate the shape of the agent's arguments. Field lists are validated separately, against the
+ * RESOLVED source (`validateFields`), because the source decides which list applies. */
 export function parseJudgeToolArgs(
   raw: Record<string, unknown>,
   rails: JudgeToolRails,
@@ -77,37 +85,28 @@ export function parseJudgeToolArgs(
     throw fail(`source.rows holds at most ${INLINE_MAX} rows; point at the call_id instead`);
   if (hasRows && !(src.rows as unknown[]).every(isObj)) throw fail("source.rows must be objects");
   const tool = typeof raw.tool === "string" ? raw.tool : undefined;
+  if (tool !== undefined && !/^[\w.:-]{1,128}$/.test(tool)) throw fail("tool must be a tool name");
   if (typeof raw.ask !== "string" || !raw.ask.trim() || raw.ask.length > 2_000)
     throw fail("ask must be a string of at most 2000 chars");
-  const allowed = (tool && rails.fields[tool]) || rails.fields["*"];
-  if (!allowed)
-    throw fail(
-      `no field list is configured for ${tool ? `tool "${tool}"` : "this source"} (operator's judge.json tool.fields)`,
-    );
-  const fieldList = (v: unknown, name: string): string[] => {
+  const list = (v: unknown, name: string): string[] => {
     if (!Array.isArray(v) || !v.length || !v.every(isPath))
       throw fail(`${name} must be a non-empty array of field names`);
-    const bad = (v as string[]).filter((f) => !allowed.includes(f));
-    if (bad.length)
-      throw fail(
-        `${name} not allowed by the operator: ${bad.join(", ")}. Allowed: ${allowed.join(", ")}`,
-      );
     return v as string[];
   };
-  const judge_fields = fieldList(raw.judge_fields, "judge_fields");
+  const judge_fields = list(raw.judge_fields, "judge_fields");
   const return_fields =
-    raw.return_fields === undefined ? undefined : fieldList(raw.return_fields, "return_fields");
+    raw.return_fields === undefined ? undefined : list(raw.return_fields, "return_fields");
   const questions = parseQuestions(raw.questions, rails.budget.max_questions);
   let combine: JudgeToolArgs["combine"];
   if (raw.combine !== undefined) {
-    if (!isObj(raw.combine) || "all" in raw.combine === "any" in raw.combine)
+    if (!isObj(raw.combine) || own(raw.combine, "all") === own(raw.combine, "any"))
       throw fail('combine must be {"all": [...]} or {"any": [...]}');
-    const key = "all" in raw.combine ? "all" : "any";
+    const key = own(raw.combine, "all") ? "all" : "any";
     const ids = raw.combine[key];
     if (
       !Array.isArray(ids) ||
       !ids.length ||
-      !ids.every((q) => typeof q === "string" && q in questions)
+      !ids.every((q) => typeof q === "string" && own(questions, q))
     )
       throw fail(`combine.${key} must list known question ids`);
     if (new Set(ids).size !== ids.length) throw fail(`combine.${key} lists a question twice`);
@@ -120,7 +119,9 @@ export function parseJudgeToolArgs(
   if (ret !== "matches" && ret !== "scores" && ret !== "counts")
     throw fail("return must be matches, scores or counts");
   return {
-    source: hasCall ? { call_id: src.call_id as string } : { rows: src.rows },
+    source: hasCall
+      ? { call_id: src.call_id as string }
+      : { rows: src.rows as Record<string, unknown>[] },
     ...(tool ? { tool } : {}),
     ask: raw.ask,
     judge_fields,
@@ -132,20 +133,54 @@ export function parseJudgeToolArgs(
   };
 }
 
-/** Fields a row does not carry (undefined or null) among a list. */
-function missingOf(row: Record<string, unknown>, fields: string[]): string[] {
-  return fields.filter((f) => {
-    const v = getPath(row, f);
-    return v === undefined || v === null || (Array.isArray(v) && v.length === 0) || v === "";
-  });
+/** Both field lists against the operator's list for the RESOLVED source tool (`*` = default). */
+export function validateFields(
+  args: JudgeToolArgs,
+  rails: JudgeToolRails,
+  sourceTool: string | undefined,
+): string | null {
+  const allowed = (sourceTool && rails.fields[sourceTool]) || rails.fields["*"];
+  if (!allowed)
+    return `no field list is configured for ${sourceTool ? `tool "${sourceTool}"` : "inline rows"} (operator's judge.json tool.fields)`;
+  for (const [name, v] of [
+    ["judge_fields", args.judge_fields],
+    ["return_fields", args.return_fields ?? []],
+  ] as const) {
+    const bad = v.filter((f) => !allowed.includes(f));
+    if (bad.length)
+      return `${name} not allowed by the operator for ${sourceTool ?? "inline rows"}: ${bad.join(", ")}. Allowed: ${allowed.join(", ")}`;
+  }
+  return null;
 }
 
-/** The fields a question mentions by name (`row.<field>`); a question that names none is read as
- * depending on every judged field. */
+/** The fields a question names (`row.<field>`), restricted to the judged ones; a question that
+ * names none depends on every judged field. */
 function fieldsOfQuestion(q: JudgeQuestion, judged: string[]): string[] {
   const named = [...q.instructions.matchAll(/`row\.([A-Za-z_][\w.-]*)`/g)].map((m) => m[1] ?? "");
   const known = named.filter((n) => judged.includes(n));
   return known.length ? known : judged;
+}
+
+/** Fields that did NOT reach the judge for this row, read from the outbound projection itself:
+ * absent, empty, or dropped by the row cap. */
+function missingFromProjection(proj: Record<string, unknown>, fields: string[]): string[] {
+  return fields.filter((f) => {
+    if (!own(proj, f)) return true;
+    const v = proj[f];
+    return v === null || v === "" || (Array.isArray(v) && v.length === 0);
+  });
+}
+
+/** Conservative token estimate for the reservation: the rows and questions as sent. */
+function estimateTokens(
+  rows: Record<string, unknown>[],
+  fields: string[],
+  ask: string,
+  nq: number,
+): number {
+  let chars = ask.length * Math.ceil(rows.length / 5);
+  for (const r of rows) chars += JSON.stringify(projectRow(r, fields)).length + nq * 200;
+  return Math.ceil(chars / 3);
 }
 
 export async function runJudgeTool(
@@ -158,26 +193,21 @@ export async function runJudgeTool(
   } catch (e) {
     return `[tool error] judge: ${e instanceof Error ? e.message : String(e)}`;
   }
-  const left = env.rails.budget.max_cost_per_run_usd - env.spentUsd();
-  if (left <= 0)
-    return `[tool error] judge: this run's judge budget ($${env.rails.budget.max_cost_per_run_usd}) is spent`;
-  // Resolve the rows
+  // Resolve the source FIRST: the resolved tool decides which field list applies.
   let rows: Record<string, unknown>[];
   let ref: { call_id: string; tool: string } | { inline: true };
+  let sourceTool: string | undefined;
   if (args.source.call_id) {
     const found = env.callResult(args.source.call_id);
-    if (!found) return `[tool error] judge: no tool call "${args.source.call_id}" in this run`;
-    if (args.tool && args.tool !== found.tool)
-      return `[tool error] judge: call "${args.source.call_id}" was ${found.tool}, not ${args.tool}`;
-    const allowedFor = env.rails.fields[found.tool] || env.rails.fields["*"];
-    if (!allowedFor) return `[tool error] judge: the operator has no field list for ${found.tool}`;
+    if (!found)
+      return `[tool error] judge: no completed tool call "${args.source.call_id}" in this run`;
+    sourceTool = found.tool;
     let parsed: unknown;
     try {
       parsed = JSON.parse(found.result);
     } catch {
-      return `[tool error] judge: the result of "${args.source.call_id}" is not JSON`;
+      return `[tool error] judge: the result of "${args.source.call_id}" (${found.tool}) is not JSON`;
     }
-    // Rows live wherever the operator's shadow policy for that tool says, else the common roots.
     const policy = env.lane.policyFor(found.tool);
     const paths = policy?.rows ?? [
       "payload.output.data",
@@ -197,13 +227,21 @@ export async function runJudgeTool(
     rows = resolved;
     ref = { call_id: args.source.call_id, tool: found.tool };
   } else {
-    rows = args.source.rows as Record<string, unknown>[];
+    rows = args.source.rows ?? [];
+    sourceTool = args.tool;
     ref = { inline: true };
   }
+  const fieldErr = validateFields(args, env.rails, sourceTool);
+  if (fieldErr) return `[tool error] judge: ${fieldErr}`;
   const cap = env.rails.budget.max_rows_per_call;
   const unprocessed = Math.max(0, rows.length - cap);
   rows = rows.slice(0, cap);
-  // Judge
+  // Reserve before dispatch: the whole estimate, or nothing.
+  const nq = Object.keys(args.questions).length;
+  const estimate = (estimateTokens(rows, args.judge_fields, args.ask, nq) * env.pricePerMtok) / 1e6;
+  const granted = env.reserve(estimate);
+  if (granted < estimate)
+    return `[tool error] judge: this run's judge budget ($${env.rails.budget.max_cost_per_run_usd}) cannot cover this call (about $${estimate.toFixed(4)}); judge fewer rows or fewer questions`;
   const policy: JudgePolicy = {
     name: "tool",
     on: "tool.result",
@@ -216,26 +254,31 @@ export async function runJudgeTool(
     batch: 5,
     max_rows: cap,
   };
-  const d: Decision = await env.lane.judge(
-    policy,
-    {
-      result: "",
-      rows,
-      runInput: env.runInput,
-      callId: "judge",
-      deadlineMs: env.rails.budget.deadline_ms,
-      ...(env.signal ? { signal: env.signal } : {}),
-    },
-    (a) => env.emitCall({ ...a, origin: "tool" }),
-  );
-  if (d.cost_usd > 0) env.charge(d.cost_usd);
-  // Combine in code
+  let d: Decision;
+  try {
+    d = await env.lane.judge(
+      policy,
+      {
+        result: "",
+        rows,
+        runInput: undefined,
+        callId: "judge",
+        deadlineMs: env.rails.budget.deadline_ms,
+        ...(env.signal ? { signal: env.signal } : {}),
+      },
+      (a) => env.emitCall({ ...a, origin: "tool" }),
+    );
+  } catch (e) {
+    env.settle(granted, granted); // unknown outcome: keep the conservative charge
+    return `[tool error] judge: ${e instanceof Error ? e.message : String(e)}`;
+  }
+  // Combine in code, on the evidence that actually reached the judge.
   const gate = args.combine
-    ? "all" in args.combine
+    ? own(args.combine, "all")
       ? (args.combine.all ?? [])
       : (args.combine.any ?? [])
     : Object.keys(args.questions);
-  const mode: "all" | "any" = args.combine && "any" in args.combine ? "any" : "all";
+  const mode: "all" | "any" = args.combine && own(args.combine, "any") ? "any" : "all";
   const byIndex = new Map(d.row_scores.map(([i, s]) => [i, s]));
   const matches: unknown[] = [];
   const unknownRows: { i: number; missing: string[] }[] = [];
@@ -243,11 +286,14 @@ export async function runJudgeTool(
   let matched = 0;
   let rejected = 0;
   const abstained = rows.length - d.rows_judged;
+  const deps = (q: string) =>
+    fieldsOfQuestion(args.questions[q] as JudgeQuestion, args.judge_fields);
   for (let i = 0; i < rows.length; i++) {
     const s = byIndex.get(i);
     if (!s) continue; // abstained
     const row = rows[i] as Record<string, unknown>;
-    const missing = missingOf(row, args.judge_fields);
+    const proj = projectRow(row, args.judge_fields);
+    const missing = missingFromProjection(proj, args.judge_fields);
     const scoreRec = {
       i,
       ref: "inline" in ref ? { inline: i } : { call_id: ref.call_id, index: i },
@@ -256,14 +302,8 @@ export async function runJudgeTool(
       ),
     };
     scoresOut.push(scoreRec);
-    // Evidence first, then the gate. A gating question whose fields the row does not carry is
-    // undecided for that row, and undecided is not a no: the row is `unknown` only when the
-    // questions that DO have evidence would otherwise let it through (all) or none of them let
-    // it through (any). A decisive fail on present evidence is a rejection either way.
-    const present = gate.filter((q) => {
-      const dep = fieldsOfQuestion(args.questions[q] as JudgeQuestion, args.judge_fields);
-      return !dep.every((f) => missing.includes(f));
-    });
+    // A question is decided for this row only when EVERY field it depends on reached the judge.
+    const present = gate.filter((q) => deps(q).every((f) => !missing.includes(f)));
     const undecided = gate.filter((q) => !present.includes(q));
     const yes = (q: string) => (s[q] ?? 0) >= args.threshold;
     let verdict: "match" | "reject" | "unknown";
@@ -273,15 +313,7 @@ export async function runJudgeTool(
     if (verdict === "unknown") {
       unknownRows.push({
         i,
-        missing: [
-          ...new Set(
-            undecided.flatMap((q) =>
-              fieldsOfQuestion(args.questions[q] as JudgeQuestion, args.judge_fields).filter((f) =>
-                missing.includes(f),
-              ),
-            ),
-          ),
-        ],
+        missing: [...new Set(undecided.flatMap((q) => deps(q).filter((f) => missing.includes(f))))],
       });
       continue;
     }
@@ -301,7 +333,7 @@ export async function runJudgeTool(
   env.emitDecision({
     policy: "tool",
     mode: "tool",
-    tool: "judge",
+    tool: sourceTool ?? "inline",
     call_id: "inline" in ref ? "inline" : ref.call_id,
     origin: "tool",
     rows_in: rows.length + unprocessed,
@@ -311,14 +343,16 @@ export async function runJudgeTool(
     matched,
     rejected,
     unknown: unknownRows.length,
-    questions: Object.keys(args.questions).length,
+    questions: nq,
     calls: d.calls,
     cost_usd: d.cost_usd,
+    reserved_usd: granted,
     input_tokens: d.input_tokens,
     latency_ms: d.latency_ms,
     model: d.model,
     ...(d.skipped ? { skipped: d.skipped } : {}),
   });
+  env.settle(granted, d.cost_usd); // after the ledger row above, so the rail never dips
   const out: Record<string, unknown> = {
     rows_in: rows.length + unprocessed,
     matched,
@@ -330,7 +364,8 @@ export async function runJudgeTool(
     combine: { [mode]: gate },
     ...(args.return === "matches" ? { matches } : {}),
     ...(args.return === "scores" ? { scores: scoresOut } : {}),
-    ...(unknownRows.length ? { unknown_rows: unknownRows.slice(0, 50) } : {}),
+    // every unknown reference, always: a generic result spill keeps the tail readable
+    ...(unknownRows.length ? { unknown_rows: unknownRows } : {}),
     ...(d.skipped
       ? { note: `judging stopped early (${d.skipped}); abstained rows were not scored` }
       : {}),
@@ -342,4 +377,4 @@ export async function runJudgeTool(
 }
 
 export const JUDGE_TOOL_DESCRIPTION =
-  "Screen many rows with a fast literal yes/no judge instead of reading them yourself: point at a tool call of this run (or inline rows), pick the fields it may read, write 1 to 8 one-property questions about `row`, get back counts and the matches with a probability each. It cannot count or compare dates. Numbers only: you write the take.";
+  "Screen many rows with a fast literal yes/no judge instead of reading them yourself: point at a tool call of this run (or inline rows), pick the fields it may read, write 1 to 8 one-property questions about `row` (or `row.<field>`), get back counts and the matches with a probability each. It cannot count or compare dates. Numbers only: you write the take.";

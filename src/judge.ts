@@ -627,8 +627,22 @@ export function buildRequest(
     for (const [qn, q] of Object.entries(policy.questions))
       questions[qid(qn, j)] = {
         type: "noul",
-        instructions: q.instructions.replace(/`row`/g, `\`rows[${j}]\``),
-        ...(q.criteria ? { criteria: q.criteria } : {}),
+        // `row` and `row.<field>` bind to this batch row; the text is scrubbed like every
+        // other string that leaves the box (questions can be agent-authored via the tool).
+        instructions: scrubText(q.instructions).replace(
+          /`row(\.[^`]*)?`/g,
+          (_m, f) => `\`rows[${j}]${f ?? ""}\``,
+        ),
+        ...(q.criteria
+          ? {
+              criteria: Object.fromEntries(
+                Object.entries(q.criteria).map(([k, v]) => [
+                  k,
+                  typeof v === "string" ? scrubText(v) : v,
+                ]),
+              ),
+            }
+          : {}),
       };
   return { state, questions };
 }

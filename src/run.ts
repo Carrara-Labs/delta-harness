@@ -8,7 +8,7 @@
 
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
-import { readdirSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { SkillRegistryAdapter } from "./adapter-defaults";
 import type { CapabilityAdapter } from "./adapters";
@@ -49,6 +49,7 @@ import {
   capAndSpill,
   elide,
   elidedArgsRejection,
+  spillPathFor,
   spillRunPrefix,
   type ToolCtx,
   type ToolDef,
@@ -154,6 +155,8 @@ export type Deps = {
   judge?: JudgeLane;
   /** Rails for the agent-callable `judge` tool; present only when the operator enabled it. */
   judgeTool?: JudgeToolRails;
+  /** The judge's input price, for the tool's spend reservation. */
+  judgePricePerMtok?: number;
   tools: Tools;
   workspace: string;
   /** Engine scratch root; defaults to the workspace (see config.scratchDir). */
@@ -460,7 +463,19 @@ export async function executeRun(
   let researchSeq = 0; // distinct artifact dirs per `research` call within this run
   let researchInFlight = false;
   /** Dollars this run spent on the judge tool; the operator's per-run rail compares against it. */
-  let judgeSpentUsd = 0; // at most one research batch per turn (bounds N + budget across calls)
+  /** Dollars this run has spent on the judge (tool AND shadow lane): the run's own judge.decision
+   * events are the ledger, so a resume never re-opens the rail; reservations are in flight. */
+  const judgeSpentUsd = (): number =>
+    Number(
+      (
+        db
+          .query(
+            "SELECT COALESCE(SUM(json_extract(data, '$.cost_usd')), 0) AS usd FROM events WHERE run_id = ? AND type = 'judge.decision'",
+          )
+          .get(run.id) as { usd: number | null } | null
+      )?.usd ?? 0,
+    );
+  let judgeReservedUsd = 0;
   // Turn-failure integrity (0.2.7): a `remember` write commits DELTA.md the instant it succeeds
   // (durable, snapshotted) — even if the turn later hits the budget wall. Track it so finalize can
   // acknowledge the committed side effect instead of returning a bare "failed", which reads as
@@ -524,35 +539,54 @@ export async function executeRun(
             runJudgeTool(args, {
               lane: deps.judge as JudgeLane,
               rails: deps.judgeTool as JudgeToolRails,
+              pricePerMtok: deps.judgePricePerMtok ?? 0,
+              // A call id is a handle to THIS run's journal. The journal holds the post-cap
+              // text; when that text carries the spill marker the complete result is at the
+              // engine's own deterministic spill path (never a path parsed out of the text).
               callResult: (callId) => {
                 const row = db
                   .query(
                     "SELECT tool, result FROM journal WHERE run_id = ? AND call_id = ? AND status = 'done'",
                   )
                   .get(run.id, callId) as { tool: string; result: string | null } | null;
-                return row?.result != null ? { tool: row.tool, result: row.result } : null;
+                if (!row || row.result == null) return null;
+                if (row.result.includes("full output saved to ")) {
+                  try {
+                    const full = readFileSync(spillPathFor(scratchRoot, run.id, callId), "utf8");
+                    if (full) return { tool: row.tool, result: full };
+                  } catch {
+                    /* fall through to the capped text */
+                  }
+                }
+                return { tool: row.tool, result: row.result };
               },
-              spentUsd: () => judgeSpentUsd,
-              charge: (usd) => {
-                judgeSpentUsd += usd;
-                addUsage(usage, {
-                  input: 0,
-                  output: 0,
-                  cacheRead: 0,
-                  cacheWrite: 0,
-                  total: 0,
-                  costUsd: usd,
-                });
-                db.query("UPDATE runs SET usage = ? WHERE id = ?").run(
-                  JSON.stringify(usage),
-                  run.id,
-                );
+              reserve: (usd) => {
+                const cap = (deps.judgeTool as JudgeToolRails).budget.max_cost_per_run_usd;
+                if (usd > cap - judgeSpentUsd() - judgeReservedUsd) return 0;
+                judgeReservedUsd += usd;
+                return usd;
+              },
+              settle: (granted, actual) => {
+                judgeReservedUsd -= granted;
+                if (actual > 0) {
+                  addUsage(usage, {
+                    input: 0,
+                    output: 0,
+                    cacheRead: 0,
+                    cacheWrite: 0,
+                    total: 0,
+                    costUsd: actual,
+                  });
+                  db.query("UPDATE runs SET usage = ? WHERE id = ?").run(
+                    JSON.stringify(usage),
+                    run.id,
+                  );
+                }
               },
               emitCall: (attrs) => events.emit("judge.call", { ...spine, turn: stepCount }, attrs),
               emitDecision: (attrs) =>
                 events.emit("judge.decision", { ...spine, turn: stepCount }, attrs),
               ...(opts.signal ? { signal: opts.signal } : {}),
-              ...(runInputOf(run) !== undefined ? { runInput: runInputOf(run) as string } : {}),
             }),
         }
       : {}),
@@ -1924,7 +1958,7 @@ async function execCall(
         },
         (attrs) => events.emit("judge.call", spine, attrs),
       );
-      const { scores, ...rest } = decision;
+      const { scores, row_scores: _rowScores, ...rest } = decision;
       events.emit("judge.decision", spine, { ...rest, scores: JSON.stringify(scores) });
       if (decision.cost_usd > 0)
         ctx.chargeUsage?.({

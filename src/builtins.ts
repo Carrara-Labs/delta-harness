@@ -999,7 +999,7 @@ export function builtinTools(
         },
         required: ["source", "ask", "judge_fields", "questions"],
       },
-      idempotent: true,
+      idempotent: false, // paid egress with no provider-side dedupe: never silently re-fired on resume
       timeoutMs: 0, // bounded by the operator's deadline_ms rail, not the tool default
       execute: async (args, ctx) => {
         if (!ctx.judgeTool)
