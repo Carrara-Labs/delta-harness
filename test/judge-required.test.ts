@@ -129,6 +129,45 @@ describe("require: the rule", () => {
       "people-search, nlp-search/run",
     );
     expect(w.description).toContain("A judge is required on list fetches");
+    expect(String((props.judge as { description: string }).description)).toContain(
+      "one yes/no question per rule the ask states",
+    );
+    // an operator hint rides at the end of the parameter's description; the engine names no product
+    const hinted = withRequiredJudge(
+      def,
+      parseJudgeFile(
+        JSON.stringify(
+          FILE({
+            require: {
+              when: { arg: "operation", matches: ["people-search"] },
+              arg: "judge",
+              default: "fits",
+              hint: "For date, tenure and degree rules pass `screen` on the same call.",
+            },
+          }),
+        ),
+      ).policies[0]!,
+    );
+    expect(
+      String(
+        (hinted.parameters as { properties: Record<string, { description: string }> }).properties
+          .judge?.description,
+      ),
+    ).toMatch(/row indices\. For date, tenure and degree rules pass `screen` on the same call\.$/);
+    expect(() =>
+      parseJudgeFile(
+        JSON.stringify(
+          FILE({
+            require: {
+              when: { arg: "operation", matches: ["people-search"] },
+              arg: "judge",
+              default: "fits",
+              hint: "x".repeat(401),
+            },
+          }),
+        ),
+      ),
+    ).toThrow("require.hint");
     expect((w.parameters as { required?: unknown }).required).toBeUndefined();
     // the same input amends the same way (a stable schema hash), and a collision is a boot error
     expect(JSON.stringify(withRequiredJudge(def, p).parameters)).toBe(JSON.stringify(w.parameters));

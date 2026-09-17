@@ -54,6 +54,10 @@ export type RequireRule = {
   arg: string;
   /** The promoted recipe the model may pass by name when it has nothing better. */
   default: string;
+  /** Operator text appended to the parameter's description: what THIS tool offers that pairs
+   * with a judgment (a code screen on the same call, a field to request). The engine stays
+   * product-neutral; the operator names the product. */
+  hint?: string;
 };
 
 export type JudgePolicy = {
@@ -250,7 +254,7 @@ export function withRequiredJudge(def: ToolDef, policy: JudgePolicy): ToolDef {
   const ops = r.when.matches.join(", ");
   const judgeSchema = {
     type: "object",
-    description: `REQUIRED when ${r.when.arg} is one of: ${ops}${r.unless ? ` (unless ${r.unless.arg} <= ${r.unless.lte})` : ""}. The judgment applied to every row that comes back, before you read them: {"recipe": "${r.default}"} uses the operator's tested questions; add "questions" (1 to 8 one-property yes/no questions about \`row\`), "threshold" or "judge_fields" to adapt it for this ask. The result then carries _judge with matched / rejected / unknown row indices.`,
+    description: `REQUIRED when ${r.when.arg} is one of: ${ops}${r.unless ? ` (unless ${r.unless.arg} <= ${r.unless.lte})` : ""}. The judgment applied to every row that comes back, before you read them. {"recipe": "${r.default}"} is the operator's tested generic question; it does not know THIS ask's rules, so add one yes/no question per rule the ask states (a tenure limit, a required title or tier, a degree year, an exclusion) as "questions" ({id: {instructions}} about \`row\`; 1 to 8, one property each, literal, no arithmetic) and the rows the block rejects are rows you never read. "threshold" and "judge_fields" adapt it too. The result carries _judge with matched / rejected / unknown row indices.${r.hint ? ` ${r.hint}` : ""}`,
     properties: {
       recipe: { type: "string", description: "a shelf recipe name" },
       questions: { type: "object", description: "id: {instructions, criteria?}" },
@@ -487,7 +491,7 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     const r = v.require;
     if (!isObj(r)) throw at("require must be an object");
     for (const k of Object.keys(r))
-      if (!["when", "unless", "arg", "default"].includes(k))
+      if (!["when", "unless", "arg", "default", "hint"].includes(k))
         throw at(`require: unknown key "${k}"`);
     const w = r.when;
     if (
@@ -510,11 +514,14 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     if (typeof r.default !== "string" || !/^[a-z0-9][a-z0-9-]{1,48}$/.test(r.default))
       throw at("require.default must be a recipe name");
     if (v.mode !== "tag") throw at("require needs mode tag (the judgment tags the result)");
+    if (r.hint !== undefined && (typeof r.hint !== "string" || r.hint.length > 400))
+      throw at("require.hint must be a string of at most 400 chars");
     require = {
       when: { arg: w.arg, matches: [...(w.matches as string[])] },
       ...(unless ? { unless } : {}),
       arg: r.arg,
       default: r.default,
+      ...(typeof r.hint === "string" && r.hint.trim() ? { hint: r.hint.trim() } : {}),
     };
   }
   return {
