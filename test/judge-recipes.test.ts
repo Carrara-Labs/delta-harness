@@ -152,6 +152,7 @@ describe("the fs store", () => {
     symlinkSync(outside, join(w3, "skills"));
     const s3 = fsRecipeStore(w3, rails(), "run-1", { model: "m", engine: "e" });
     expect(() => s3.save("esc", "x", DEF, false)).toThrow("is a symlink");
+    expect(() => s3.load("esc")).toThrow("is a symlink");
     expect(() => s3.list()).toThrow("is a symlink");
     const w4 = ws();
     const s4 = fsRecipeStore(w4, rails(), "run-1", { model: "m", engine: "e" });
