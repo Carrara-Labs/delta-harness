@@ -64,6 +64,11 @@ export type JudgePolicy = {
    * the row, zero or several matches is nobody to judge. Declared by the producer, never inferred
    * from shape (a one-column tuple holding an array is indistinguishable from a match list). */
   bulk?: string;
+  /** Optional: `{path, is}`. When `path` resolves to a string on the result and it differs from
+   * `is`, the result is skipped (`kind`): company rows share the people path on some tools and
+   * the harness cannot tell them apart by path. Declared by the producer (Aperture sets
+   * `payload._rows_kind` = person | company | mixed); an undeclared page is judged as before. */
+  kind?: { path: string; is: string };
   /** Row keys (dot paths) copied into the judge state. Explicit: nothing else leaves the box. */
   row_fields: string[];
   ask: JudgeAsk;
@@ -127,6 +132,7 @@ const POLICY_KEYS: ReadonlySet<string> = new Set([
   "rows",
   "columns",
   "bulk",
+  "kind",
   "row_fields",
   "ask",
   "questions",
@@ -282,6 +288,11 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     throw at("rows must be a dot path like output.data, or a list of them");
   if (v.columns !== undefined && !isPath(v.columns)) throw at("columns must be a dot path");
   if (v.bulk !== undefined && !isPath(v.bulk)) throw at("bulk must be a dot path");
+  if (v.kind !== undefined) {
+    const k = v.kind;
+    if (!isObj(k) || !isPath(k.path) || typeof k.is !== "string" || !/^[\w-]{1,32}$/.test(k.is))
+      throw at("kind must be {path: <dot path>, is: <word>}");
+  }
   if (!Array.isArray(v.row_fields) || !v.row_fields.length || !v.row_fields.every(isPath))
     throw at("row_fields must be a non-empty array of dot paths");
   {
@@ -342,6 +353,7 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     rows: rowsPaths as string[],
     ...(typeof v.columns === "string" ? { columns: v.columns } : {}),
     ...(typeof v.bulk === "string" ? { bulk: v.bulk } : {}),
+    ...(isObj(v.kind) ? { kind: { path: v.kind.path as string, is: v.kind.is as string } } : {}),
     row_fields: v.row_fields as string[],
     ask,
     questions,
@@ -851,7 +863,7 @@ export type Decision = {
   rows_would_filter: number;
   /** Why rows were left alone: not JSON / path not an array of objects, no ask, cooldown, the cap,
    * the deadline (or the run's cancellation). */
-  skipped?: "shape" | "no_ask" | "cooldown" | "max_rows" | "deadline" | "empty";
+  skipped?: "shape" | "no_ask" | "cooldown" | "max_rows" | "deadline" | "empty" | "kind";
   /** Per-row scores for the first thresholded (else first) question: `[row index, noul]`. */
   scores: [number, number][];
   /** Every question's score per judged row, for the tool's combine step. Local only. */
@@ -995,6 +1007,10 @@ export class JudgeLane {
         return { ...d, skipped: "shape" };
       }
       rows = resolveRows(parsed, policy);
+      // A declared row kind that is not the one this policy judges: nobody to judge, no request.
+      const kind = policy.kind ? getPath(parsed, policy.kind.path) : undefined;
+      if (typeof kind === "string" && kind !== policy.kind?.is)
+        return { ...d, rows_in: rows?.length ?? 0, skipped: "kind" };
     }
     if (!rows || !rows.length) return { ...d, skipped: "shape" };
     d.rows_in = rows.length;

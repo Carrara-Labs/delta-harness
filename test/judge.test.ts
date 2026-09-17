@@ -287,6 +287,10 @@ describe("state assembly", () => {
       parseJudgeFile(withRows({ ask: { from: "run.input", after: "Q:", thread: 2 } })),
     ).toThrow("ask.thread needs ask.until");
     expect(() => parseJudgeFile(withRows({ bulk: 7 }))).toThrow("bulk must be a dot path");
+    expect(() => parseJudgeFile(withRows({ kind: "person" }))).toThrow("kind must be");
+    expect(() =>
+      parseJudgeFile(withRows({ kind: { path: "payload._rows_kind", is: "a b" } })),
+    ).toThrow("kind must be");
     expect(
       resolveThreadAsk({ from: "run.input", after: "QUESTION:", thread: 1 }, "QUESTION: now", [
         "QUESTION: earlier Routing: private card",
@@ -579,6 +583,36 @@ describe("JudgeLane.judge (shadow)", () => {
     expect(e.rows_empty).toBe(2);
     expect(e.calls).toBe(0);
     expect(calls.flatMap((c) => c.state.rows)).toHaveLength(3);
+  });
+
+  test("a result declaring another row kind is skipped (kind), never sent; an undeclared page is judged", async () => {
+    const { client, calls } = fakeClient(() => 0.9);
+    const policy = { ...policy1(), kind: { path: "_rows_kind", is: "person" } };
+    const lane = new JudgeLane({ policies: [policy], client, pricePerMtok: 0.042, model: "m" });
+    const company = JSON.stringify({
+      _rows_kind: "company",
+      output: { data: [{ headline: "Acme" }, { headline: "Beta" }] },
+    });
+    const d = await lane.judge(
+      policy,
+      { result: company, runInput: "QUESTION: q", callId: "c1" },
+      () => {},
+    );
+    expect(d.skipped).toBe("kind");
+    expect(d.rows_in).toBe(2);
+    expect(d.rows_judged).toBe(0);
+    expect(calls).toHaveLength(0);
+    const plain = await lane.judge(
+      policy,
+      { result: result([{ headline: "PM" }]), runInput: "QUESTION: q", callId: "c2" },
+      () => {},
+    );
+    expect(plain.rows_judged).toBe(1);
+    const mixed = JSON.stringify({ _rows_kind: "mixed", output: { data: [{ headline: "PM" }] } });
+    expect(
+      (await lane.judge(policy, { result: mixed, runInput: "QUESTION: q", callId: "c3" }, () => {}))
+        .skipped,
+    ).toBe("kind");
   });
 
   test("a failed batch abstains for its rows only; no ask / bad shape / non-JSON skip cleanly", async () => {
