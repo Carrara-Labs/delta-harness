@@ -64,10 +64,11 @@ export type JudgePolicy = {
    * the row, zero or several matches is nobody to judge. Declared by the producer, never inferred
    * from shape (a one-column tuple holding an array is indistinguishable from a match list). */
   bulk?: string;
-  /** Optional: `{path, is}`. When `path` resolves to a string on the result and it differs from
-   * `is`, the result is skipped (`kind`): company rows share the people path on some tools and
-   * the harness cannot tell them apart by path. Declared by the producer (Aperture sets
-   * `payload._rows_kind` = person | company | mixed); an undeclared page is judged as before. */
+  /** Optional: `{path, is}`. Once set, a result is judged only when `path` resolves to exactly
+   * `is`; another kind OR a missing declaration is skipped (`kind`): company rows share the
+   * people path on some tools, the harness cannot tell them apart by path, and a producer that
+   * drops the flag must not silently re-enable scoring. Declared by the producer per page
+   * (Aperture sets `payload._rows_kind` = person | company | mixed). */
   kind?: { path: string; is: string };
   /** Row keys (dot paths) copied into the judge state. Explicit: nothing else leaves the box. */
   row_fields: string[];
@@ -779,6 +780,13 @@ export function outboundChars(
   return chars;
 }
 
+/** A policy with `kind` judges a result only when the declared kind is exactly the expected one;
+ * a missing or foreign declaration is a skip. Shared by the lane, the reserve estimate and the
+ * CLI so all three agree before anything is sized or sent. */
+export function kindMatches(policy: Pick<JudgePolicy, "kind">, parsed: unknown): boolean {
+  return !policy.kind || getPath(parsed, policy.kind.path) === policy.kind.is;
+}
+
 /** Indices of the rows the judge would actually see: a row on which no `row_field` resolves would
  * reach it as `{}` and come back with a score about nothing, so it abstains unsent. */
 export function liveRows(
@@ -1007,10 +1015,11 @@ export class JudgeLane {
         return { ...d, skipped: "shape" };
       }
       rows = resolveRows(parsed, policy);
-      // A declared row kind that is not the one this policy judges: nobody to judge, no request.
-      const kind = policy.kind ? getPath(parsed, policy.kind.path) : undefined;
-      if (typeof kind === "string" && kind !== policy.kind?.is)
-        return { ...d, rows_in: rows?.length ?? 0, skipped: "kind" };
+      // Not the kind this policy judges (or undeclared): nobody to judge, no request.
+      if (!kindMatches(policy, parsed)) {
+        const n = rows?.length ?? 0;
+        return { ...d, rows_in: n, rows_abstained: n, skipped: "kind" };
+      }
     }
     if (!rows || !rows.length) return { ...d, skipped: "shape" };
     d.rows_in = rows.length;

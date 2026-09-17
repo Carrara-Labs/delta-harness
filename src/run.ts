@@ -20,6 +20,7 @@ import { hydrate, type RecalledMemory, recallAgentMemory } from "./hydrate";
 import {
   type JudgeLane,
   type JudgeToolRails,
+  kindMatches,
   liveRows,
   outboundChars,
   resolveRows,
@@ -2002,9 +2003,10 @@ async function execCall(
     const priorInputs = "literal" in judgePolicy.ask ? [] : (ctx.judgePriorInputs?.() ?? []);
     const shadowEstimate = (() => {
       try {
-        const rows = resolveRows(JSON.parse(preCapForJudge), judgePolicy);
+        const parsed = JSON.parse(preCapForJudge);
+        const rows = resolveRows(parsed, judgePolicy);
         const ask = resolveThreadAsk(judgePolicy.ask, runInputOf(run), priorInputs);
-        if (!rows || ask === undefined) return 0; // judge() will skip shape / no_ask
+        if (!rows || ask === undefined || !kindMatches(judgePolicy, parsed)) return 0; // judge() will skip shape / no_ask / kind
         return (
           (outboundChars(
             judgePolicy,

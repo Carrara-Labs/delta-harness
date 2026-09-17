@@ -585,7 +585,7 @@ describe("JudgeLane.judge (shadow)", () => {
     expect(calls.flatMap((c) => c.state.rows)).toHaveLength(3);
   });
 
-  test("a result declaring another row kind is skipped (kind), never sent; an undeclared page is judged", async () => {
+  test("a result declaring another row kind, or none, is skipped (kind) with its rows abstained, never sent", async () => {
     const { client, calls } = fakeClient(() => 0.9);
     const policy = { ...policy1(), kind: { path: "_rows_kind", is: "person" } };
     const lane = new JudgeLane({ policies: [policy], client, pricePerMtok: 0.042, model: "m" });
@@ -602,12 +602,25 @@ describe("JudgeLane.judge (shadow)", () => {
     expect(d.rows_in).toBe(2);
     expect(d.rows_judged).toBe(0);
     expect(calls).toHaveLength(0);
+    expect(d.rows_abstained).toBe(2);
+    // undeclared: once the policy names a kind, a missing declaration is a skip too
     const plain = await lane.judge(
       policy,
       { result: result([{ headline: "PM" }]), runInput: "QUESTION: q", callId: "c2" },
       () => {},
     );
-    expect(plain.rows_judged).toBe(1);
+    expect(plain.skipped).toBe("kind");
+    expect(plain.rows_abstained).toBe(1);
+    const person = JSON.stringify({ _rows_kind: "person", output: { data: [{ headline: "PM" }] } });
+    expect(
+      (
+        await lane.judge(
+          policy,
+          { result: person, runInput: "QUESTION: q", callId: "c4" },
+          () => {},
+        )
+      ).rows_judged,
+    ).toBe(1);
     const mixed = JSON.stringify({ _rows_kind: "mixed", output: { data: [{ headline: "PM" }] } });
     expect(
       (await lane.judge(policy, { result: mixed, runInput: "QUESTION: q", callId: "c3" }, () => {}))

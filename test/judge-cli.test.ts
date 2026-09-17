@@ -112,6 +112,24 @@ describe("delta judge test", () => {
       (await run({ DELTA_JUDGE_KEY: "k", DELTA_JUDGE_EGRESS: "1" }, [none])).out,
     );
     expect(n.warning).toContain("every row would abstain");
+    const kinded = join(dir, "kind.json");
+    writeFileSync(
+      kinded,
+      JSON.stringify({
+        ...fixture,
+        judge: {
+          ...judge,
+          policies: {
+            fits: { ...judge.policies.fits, kind: { path: "payload._rows_kind", is: "person" } },
+          },
+        },
+      }),
+    );
+    const k = JSON.parse(
+      (await run({ DELTA_JUDGE_KEY: "k", DELTA_JUDGE_EGRESS: "1" }, [kinded])).out,
+    );
+    expect(k.rows).toContain("skipped: kind");
+    expect(k.rows).toContain("declares null");
   });
 
   test("scrubs a padded key everywhere it could surface, including a literal ask and errors", async () => {
