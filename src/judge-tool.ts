@@ -97,6 +97,27 @@ export function parseJudgeToolArgs(
   if (tool !== undefined && !/^[\w.:-]{1,128}$/.test(tool)) throw fail("tool must be a tool name");
   if (typeof raw.ask !== "string" || !raw.ask.trim() || raw.ask.length > 2_000)
     throw fail("ask must be a string of at most 2000 chars");
+  const judgment = parseJudgment(raw, rails);
+  return {
+    source: hasCall
+      ? { call_id: src.call_id as string }
+      : { rows: src.rows as Record<string, unknown>[] },
+    ...(tool ? { tool } : {}),
+    ask: raw.ask,
+    ...judgment,
+  };
+}
+
+/** The judgment part of a call (fields, questions, combine, threshold, return), shared by the
+ * standalone tool and the required-fetch path. Every rule the tool applies applies here. */
+export function parseJudgment(
+  raw: Record<string, unknown>,
+  rails: JudgeToolRails,
+): Pick<
+  JudgeToolArgs,
+  "judge_fields" | "return_fields" | "questions" | "combine" | "threshold" | "return"
+> {
+  const fail = (m: string) => new Error(m);
   const list = (v: unknown, name: string): string[] => {
     if (!Array.isArray(v) || !v.length || !v.every(isPath))
       throw fail(`${name} must be a non-empty array of field names`);
@@ -144,17 +165,92 @@ export function parseJudgeToolArgs(
   if (ret !== "matches" && ret !== "scores" && ret !== "counts")
     throw fail("return must be matches, scores or counts");
   return {
-    source: hasCall
-      ? { call_id: src.call_id as string }
-      : { rows: src.rows as Record<string, unknown>[] },
-    ...(tool ? { tool } : {}),
-    ask: raw.ask,
     judge_fields,
     ...(return_fields ? { return_fields } : {}),
     questions,
     ...(combine ? { combine } : {}),
     threshold,
     return: ret,
+  };
+}
+
+export type PerCallJudgment = {
+  judge_fields: string[];
+  questions: Record<string, JudgeQuestion>;
+  threshold: number;
+  recipe?: { name: string; hash: string; status: "promoted" | "draft"; adapted: boolean };
+  effective_hash: string;
+  definition: RecipeDefinition;
+};
+
+const JUDGE_ARG_KEYS = [
+  "recipe",
+  "questions",
+  "threshold",
+  "judge_fields",
+  "combine",
+  "return_fields",
+];
+
+/** The `judge` argument of a required fetch, validated exactly like a standalone call: a shelf
+ * recipe (promoted, or this run's own draft) as the base, the caller's keys replacing it
+ * wholesale, fields against the operator's list for the source tool. Throws with the reason. */
+export function parsePerCallJudgment(
+  raw: unknown,
+  rails: JudgeToolRails,
+  sourceTool: string,
+  store: RecipeStore | undefined,
+): PerCallJudgment {
+  if (!isObj(raw)) throw new Error("the judge argument must be an object");
+  for (const k of Object.keys(raw))
+    if (!JUDGE_ARG_KEYS.includes(k)) throw new Error(`judge: unknown key "${k}"`);
+  const base: Record<string, unknown> = {};
+  let recipe: PerCallJudgment["recipe"];
+  if (raw.recipe !== undefined) {
+    if (typeof raw.recipe !== "string" || !RECIPE_NAME.test(raw.recipe))
+      throw new Error("judge.recipe must be a recipe name");
+    if (!store) throw new Error("no recipe shelf in this context");
+    const loaded = store.load(raw.recipe);
+    if (loaded.status !== "promoted" && loaded.author_run !== store.runId)
+      throw new Error(
+        `recipe "${raw.recipe}" is another run's draft; a required judgment needs a promoted recipe or your own`,
+      );
+    for (const k of DEF_KEYS)
+      if (loaded.definition[k] !== undefined) base[k] = loaded.definition[k];
+    recipe = {
+      name: loaded.name,
+      hash: loaded.hash,
+      status: loaded.status,
+      adapted: DEF_KEYS.some((k) => raw[k] !== undefined),
+    };
+  } else if (raw.questions === undefined) {
+    throw new Error("the judge needs a recipe name, or questions");
+  }
+  const { recipe: _r, ...overrides } = raw;
+  const merged: Record<string, unknown> = { ...base, ...overrides };
+  // As on the one-liner: fields absent means everything the operator allows for this tool.
+  if (merged.judge_fields === undefined) {
+    const allowed = rails.fields[sourceTool] ?? rails.fields["*"];
+    if (allowed) merged.judge_fields = allowed;
+  }
+  const j = parseJudgment(merged, rails);
+  const err = validateFields({ ...j, source: { rows: [] }, ask: "-" }, rails, sourceTool);
+  if (err) throw new Error(err);
+  const definition: RecipeDefinition = {
+    judge_fields: j.judge_fields,
+    ...(j.return_fields ? { return_fields: j.return_fields } : {}),
+    questions: j.questions,
+    ...(j.combine ? { combine: j.combine } : {}),
+    threshold: j.threshold,
+    return: j.return,
+  };
+  return {
+    judge_fields: j.judge_fields,
+    questions: j.questions,
+    threshold: j.threshold,
+    ...(recipe ? { recipe } : {}),
+    effective_hash: recipeHash(definition),
+    definition,
   };
 }
 

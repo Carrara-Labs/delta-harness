@@ -23,7 +23,7 @@ import { openDb } from "./db";
 import { Events } from "./events";
 import { Exporter } from "./exporter";
 import { sweepTrash } from "./files";
-import { JudgeLane, makeJudgeClient } from "./judge";
+import { JudgeLane, makeJudgeClient, withRequiredJudge } from "./judge";
 import { acquireLease, releaseLease, renewLease } from "./lease";
 import { LocalSkillsAdapter } from "./local-skills";
 import { McpRegistry } from "./mcp";
@@ -39,6 +39,7 @@ import { registerSecretValue } from "./scrub";
 import { loadSelf } from "./self";
 import { createServer } from "./server";
 import { stripSkillRegistryTools } from "./skill-registry";
+import type { ToolDef } from "./tools";
 import { elide, testTools } from "./tools";
 import { declaredNames, Vault } from "./vault";
 import { HARNESS_VERSION } from "./version";
@@ -393,7 +394,14 @@ if (!cfg.safeMode) {
 
   // Connect configured MCP servers (spec §D). Their tools fold into the registry
   // and appear in the tool directory. A failing server is logged, never fatal.
-  mcp = new McpRegistry(deps.tools, deps.vault ?? null);
+  // A required-judge rule amends the named tool's schema and strips the judgment before the
+  // call reaches the server, on connect and on every reconnect.
+  const requireJudge = (def: ToolDef): ToolDef => {
+    const p = deps.judge?.policyFor(def.name);
+    return p?.require ? withRequiredJudge(def, p) : def;
+  };
+  for (const [n, def] of [...deps.tools]) deps.tools.set(n, requireJudge(def));
+  mcp = new McpRegistry(deps.tools, deps.vault ?? null, requireJudge);
   for (const server of cfg.mcpServers) {
     const r = await mcp.add(server);
     console.log(

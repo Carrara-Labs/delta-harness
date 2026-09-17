@@ -24,13 +24,14 @@ import {
   kindMatches,
   liveRows,
   outboundChars,
+  requireApplies,
   resolveRows,
   resolveThreadAsk,
   TAG_BLOCK_MAX,
   tagResult,
 } from "./judge";
 import { fsRecipeStore } from "./judge-recipes";
-import { runJudgeTool } from "./judge-tool";
+import { type PerCallJudgment, parsePerCallJudgment, runJudgeTool } from "./judge-tool";
 import type { Policy } from "./policy";
 import { renderPolicy } from "./policy";
 import { getProfile, grantSelfWrite, SAFE_FLOOR } from "./profiles";
@@ -529,6 +530,13 @@ export async function executeRun(
     db.query("UPDATE runs SET usage = ? WHERE id = ?").run(JSON.stringify(usage), run.id);
   };
   let priorInputsCache: string[] | undefined;
+  const recipeStore =
+    deps.judgeTool && deps.judge
+      ? fsRecipeStore(resolve(deps.workspace), deps.judgeTool.recipes, run.id, {
+          model: deps.judge.model,
+          engine: HARNESS_VERSION,
+        })
+      : undefined;
   const judgeRail: JudgeRail = {
     reserve: (usd) => {
       const cap = deps.judgeTool?.budget.max_cost_per_run_usd ?? Number.POSITIVE_INFINITY;
@@ -604,6 +612,7 @@ export async function executeRun(
             }
             return priorInputsCache;
           },
+          ...(recipeStore ? { judgeRecipes: recipeStore } : {}),
           ...(deps.judgeTool
             ? {
                 judgeTool: (args: Record<string, unknown>) =>
@@ -612,12 +621,7 @@ export async function executeRun(
                     rails: deps.judgeTool as JudgeToolRails,
                     pricePerMtok: deps.judgePricePerMtok ?? 0,
                     rail: judgeRail,
-                    recipes: fsRecipeStore(
-                      resolve(deps.workspace),
-                      (deps.judgeTool as JudgeToolRails).recipes,
-                      run.id,
-                      { model: (deps.judge as JudgeLane).model, engine: HARNESS_VERSION },
-                    ),
+                    recipes: recipeStore,
                     // A call id is a handle to THIS run's journal. The journal holds the post-cap
                     // text; when that text carries the spill marker the complete result is at
                     // the engine's own deterministic spill path (the current scratch root, else
@@ -1862,7 +1866,10 @@ async function execCall(
   // Never on a replayed journal row, never throwing into the turn. Billed through `usage` like a
   // utility call so the cost ceiling sees it; tokens deliberately NOT counted (a judge call reads
   // the result, it is not model context).
-  const judgePolicy = deps.judge?.policyFor(name);
+  const basePolicy = deps.judge?.policyFor(name);
+  /** The policy for THIS call: the operator's, or with the fetch's required judgment folded in. */
+  let judgePolicy = basePolicy;
+  let perCall: PerCallJudgment | undefined;
   const runJudge = async (): Promise<Decision | undefined> => {
     if (!deps.judge || !judgePolicy || preCapForJudge === undefined) return undefined;
 
@@ -1985,6 +1992,28 @@ async function execCall(
       const echoed = (deps.toolArgCap ?? 0) > 0 ? elidedArgsRejection(args) : null;
       if (echoed) throw new Error(echoed.replace("[tool error] ", ""));
       executedArgs = args; // reused by the elision below — the object is parsed exactly once
+      // A required judgment (slice 2c): validated here, BEFORE the fetch, against the rails and
+      // the shelf; a bad or missing one refuses the call and fetches nothing. What passes
+      // becomes this call's policy (questions, threshold, fields); the tool wrapper strips it.
+      if (basePolicy?.require && requireApplies(basePolicy, args)) {
+        const rq = basePolicy.require;
+        if (!deps.judgeTool)
+          throw new Error("a judge is required on this fetch but the judge tool rails are off");
+        try {
+          perCall = parsePerCallJudgment(args[rq.arg], deps.judgeTool, name, ctx.judgeRecipes);
+        } catch (e) {
+          throw new Error(
+            `this fetch needs a judge (${e instanceof Error ? e.message : String(e)}). Pass {"${rq.arg}": {"recipe": "${rq.default}"}} for the operator's default, or start from it and add questions for this ask`,
+          );
+        }
+        const th = perCall.threshold;
+        judgePolicy = {
+          ...basePolicy,
+          row_fields: perCall.judge_fields,
+          questions: perCall.questions,
+          threshold: Object.fromEntries(Object.keys(perCall.questions).map((q) => [q, th])),
+        };
+      }
       if (toolMs > 0) {
         // Compose the caller's cancel with a fresh timeout controller; the timer is cleared the
         // moment the tool settles, so a fast call leaves no lingering timer.
@@ -2038,7 +2067,8 @@ async function execCall(
         : {}),
     });
     // Tag mode: judge now, splice the verdict into the head of the result, then cap as usual.
-    if (judgePolicy?.mode === "tag") {
+    // A refused or failed call has no rows: nothing to judge, nothing to record.
+    if (judgePolicy?.mode === "tag" && !result.startsWith("[tool error]")) {
       const decision = await runJudge();
       if (decision) {
         // The block must fit inside what a cap keeps at the head (capAndSpill keeps 60% of the
@@ -2052,10 +2082,24 @@ async function execCall(
           cap,
         );
         if ("text" in tag) result = tag.text;
-        recordDecision(
-          decision,
-          "text" in tag ? { tagged: true } : { tagged: false, tag_reason: tag.reason },
-        );
+        recordDecision(decision, {
+          ...("text" in tag ? { tagged: true } : { tagged: false, tag_reason: tag.reason }),
+          ...(perCall
+            ? {
+                origin: "require",
+                effective_hash: perCall.effective_hash,
+                effective_definition: JSON.stringify(perCall.definition),
+                ...(perCall.recipe
+                  ? {
+                      recipe: perCall.recipe.name,
+                      recipe_hash: perCall.recipe.hash,
+                      recipe_status: perCall.recipe.status,
+                      recipe_adapted: perCall.recipe.adapted,
+                    }
+                  : {}),
+              }
+            : {}),
+        });
       }
     }
     // Cap oversized output at the source — it's persisted AND re-sent every turn, and a single

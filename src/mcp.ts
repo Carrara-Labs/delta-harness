@@ -391,6 +391,10 @@ export class McpRegistry {
   constructor(
     private registry: Tools,
     private vault?: Vault | null,
+    /** Applied to every tool a server offers, on connect and on every reconnect, before it is
+     * registered (an operator rule such as a required judge parameter; a bad rule is an error
+     * for that server, reported, never a crash). */
+    private decorate?: (def: ToolDef) => ToolDef,
   ) {}
 
   /** Connect a server and fold its tools in. Errors are returned, not thrown —
@@ -407,7 +411,7 @@ export class McpRegistry {
       conn = new McpConnection(config, this.vault);
       const defs = await conn.connect();
       this.connections.set(config.name, conn);
-      for (const def of defs) this.registry.set(def.name, def);
+      for (const def of defs) this.registry.set(def.name, this.decorate ? this.decorate(def) : def);
       return { ok: true, tools: defs.length };
     } catch (e) {
       conn?.close(); // reap the child/socket if it was constructed — never tracked for removal

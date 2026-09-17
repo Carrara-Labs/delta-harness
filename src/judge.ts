@@ -22,6 +22,7 @@
 
 import { type ProviderErrorClass, providerErrorClass } from "./provider";
 import { scrubText } from "./scrub";
+import type { ToolDef } from "./tools";
 
 export type JudgeQuestion = {
   instructions: string;
@@ -45,6 +46,15 @@ export type JudgeAsk =
 export const THREAD_ASK_MAX = 8;
 /** The combined ask when earlier turns ride along; the per-turn cap stays ASK_CHARS. */
 export const THREAD_ASK_CHARS = 6_000;
+
+export type RequireRule = {
+  when: { arg: string; matches: string[] };
+  /** A trusted request argument at or under which the fetch is exempt (a small lookup). */
+  unless?: { arg: string; lte: number };
+  arg: string;
+  /** The promoted recipe the model may pass by name when it has nothing better. */
+  default: string;
+};
 
 export type JudgePolicy = {
   name: string;
@@ -72,6 +82,11 @@ export type JudgePolicy = {
   kind?: { path: string; is: string };
   /** Row keys (dot paths) copied into the judge state. Explicit: nothing else leaves the box. */
   row_fields: string[];
+  /** The judge as a REQUIRED parameter of the fetch (slice 2c): when the call's `when.arg` is one
+   * of `matches` (and not exempted by `unless`), the call must carry `arg` (a judgment: a shelf
+   * recipe, or one adapted for this ask) or it is refused before anything is fetched; the
+   * judgment then tags the result. Only with mode `tag`. */
+  require?: RequireRule;
   ask: JudgeAsk;
   questions: Record<string, JudgeQuestion>;
   /** `shadow`: score and record, the result untouched. `tag`: the same judgment, and its verdict
@@ -144,6 +159,7 @@ const POLICY_KEYS: ReadonlySet<string> = new Set([
   "columns",
   "bulk",
   "kind",
+  "require",
   "row_fields",
   "ask",
   "questions",
@@ -182,7 +198,76 @@ export function parseJudgeFile(raw: string | undefined): JudgeFile {
     tools.add(p.tool);
     policies.push(p);
   }
+  for (const p of policies) {
+    if (!p.require) continue;
+    if (!tool?.enabled)
+      throw new Error(
+        `judge.json: policies.${p.name}: require needs an enabled tool section (its rails and shelf)`,
+      );
+    if (tool.recipes.promoted[p.require.default] === undefined)
+      throw new Error(
+        `judge.json: policies.${p.name}: require.default "${p.require.default}" must be a promoted recipe`,
+      );
+  }
   return { version: 1, policies, ...(tool ? { tool } : {}) };
+}
+
+/** Does this call fall under the policy's requirement? Decided on trusted request arguments only. */
+export function requireApplies(
+  policy: Pick<JudgePolicy, "require">,
+  args: Record<string, unknown>,
+): boolean {
+  const r = policy.require;
+  if (!r) return false;
+  const v = args[r.when.arg];
+  if (typeof v !== "string" || !r.when.matches.includes(v)) return false;
+  if (r.unless) {
+    const n = args[r.unless.arg];
+    if (typeof n === "number" && n <= r.unless.lte) return false;
+  }
+  return true;
+}
+
+/** The named tool as the model sees it under a `require` rule: one added `judge` property (a
+ * collision is a boot error), one added sentence, and an execute that refuses a qualifying call
+ * without a judgment and strips the judgment before the call reaches the tool (the tool never
+ * sees it). The run loop validates the judgment fully before this executes; this wrapper is
+ * the last line for paths that bypass the loop. Deterministic and ask-independent, so the
+ * tool schema hash is stable. */
+export function withRequiredJudge(def: ToolDef, policy: JudgePolicy): ToolDef {
+  const r = policy.require;
+  if (!r) return def;
+  const params = def.parameters as { properties?: unknown };
+  const props = isObj(params.properties) ? params.properties : {};
+  if (Object.hasOwn(props, r.arg))
+    throw new Error(
+      `judge.json: policies.${policy.name}: tool ${def.name} already has a "${r.arg}" parameter`,
+    );
+  const ops = r.when.matches.join(", ");
+  const judgeSchema = {
+    type: "object",
+    description: `REQUIRED when ${r.when.arg} is one of: ${ops}${r.unless ? ` (unless ${r.unless.arg} <= ${r.unless.lte})` : ""}. The judgment applied to every row that comes back, before you read them: {"recipe": "${r.default}"} uses the operator's tested questions; add "questions" (1 to 8 one-property yes/no questions about \`row\`), "threshold" or "judge_fields" to adapt it for this ask. The result then carries _judge with matched / rejected / unknown row indices.`,
+    properties: {
+      recipe: { type: "string", description: "a shelf recipe name" },
+      questions: { type: "object", description: "id: {instructions, criteria?}" },
+      threshold: { type: "number" },
+      judge_fields: { type: "array", items: { type: "string" } },
+    },
+  };
+  return {
+    ...def,
+    description: `${def.description} A judge is required on list fetches (${ops}): see the ${r.arg} parameter.`,
+    parameters: {
+      ...(def.parameters as Record<string, unknown>),
+      properties: { ...props, [r.arg]: judgeSchema },
+    },
+    execute: async (args, ctx) => {
+      if (requireApplies(policy, args) && !isObj(args[r.arg]))
+        return `[tool error] this fetch needs a judge: pass {"${r.arg}": {"recipe": "${r.default}"}} for the operator's default, or start from it and add questions for this ask`;
+      const { [r.arg]: _judge, ...rest } = args;
+      return def.execute(rest, ctx);
+    },
+  };
 }
 
 const TOOL_KEYS: ReadonlySet<string> = new Set([
@@ -393,6 +478,48 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     throw at(`max_rows must be an integer 1..${ROWS_MAX}`);
   if (v.mode === "tag" && !threshold)
     throw at("mode tag needs a threshold (what counts as a match)");
+  let require: RequireRule | undefined;
+  if (v.require !== undefined) {
+    const r = v.require;
+    if (!isObj(r)) throw at("require must be an object");
+    for (const k of Object.keys(r))
+      if (!["when", "unless", "arg", "default"].includes(k))
+        throw at(`require: unknown key "${k}"`);
+    const w = r.when;
+    if (
+      !isObj(w) ||
+      typeof w.arg !== "string" ||
+      !isIdent(w.arg) ||
+      !Array.isArray(w.matches) ||
+      !w.matches.length ||
+      !w.matches.every((x) => typeof x === "string" && x.length > 0 && x.length <= 128)
+    )
+      throw at("require.when must be {arg: <name>, matches: [non-empty strings]}");
+    let unless: RequireRule["unless"];
+    if (r.unless !== undefined) {
+      const u = r.unless;
+      if (
+        !isObj(u) ||
+        typeof u.arg !== "string" ||
+        !isIdent(u.arg) ||
+        typeof u.lte !== "number" ||
+        !Number.isFinite(u.lte)
+      )
+        throw at("require.unless must be {arg: <name>, lte: <number>}");
+      unless = { arg: u.arg, lte: u.lte };
+    }
+    if (typeof r.arg !== "string" || !isIdent(r.arg))
+      throw at("require.arg must be an argument name");
+    if (typeof r.default !== "string" || !/^[a-z0-9][a-z0-9-]{1,48}$/.test(r.default))
+      throw at("require.default must be a recipe name");
+    if (v.mode !== "tag") throw at("require needs mode tag (the judgment tags the result)");
+    require = {
+      when: { arg: w.arg, matches: [...(w.matches as string[])] },
+      ...(unless ? { unless } : {}),
+      arg: r.arg,
+      default: r.default,
+    };
+  }
   return {
     name,
     on: "tool.result",
@@ -401,6 +528,7 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     ...(typeof v.columns === "string" ? { columns: v.columns } : {}),
     ...(typeof v.bulk === "string" ? { bulk: v.bulk } : {}),
     ...(isObj(v.kind) ? { kind: { path: v.kind.path as string, is: v.kind.is as string } } : {}),
+    ...(require ? { require } : {}),
     row_fields: v.row_fields as string[],
     ask,
     questions,
