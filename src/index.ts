@@ -110,9 +110,8 @@ function buildDeps(cfg: Config, dbPath: string): Deps {
     chat,
     ...(chatUtility ? { chatUtility } : {}),
     ...(judge ? { judge } : {}),
-    ...(judge && cfg.judgeTool && cfg.judge
-      ? { judgeTool: cfg.judgeTool, judgePricePerMtok: cfg.judge.pricePerMtok }
-      : {}),
+    ...(judge && cfg.judge ? { judgePricePerMtok: cfg.judge.pricePerMtok } : {}),
+    ...(judge && cfg.judgeTool ? { judgeTool: cfg.judgeTool } : {}),
     tools,
     workspace: cfg.workspace,
     scratchDir: cfg.scratchDir,

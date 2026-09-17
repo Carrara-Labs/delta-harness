@@ -195,6 +195,7 @@ export async function reflect(
   // Spread over zero: a pre-cacheWrite persisted row rehydrates with 0, never NaN.
   const prev = run.usage ? { ...zero, ...(JSON.parse(run.usage) as Partial<Usage>) } : zero;
   const merged: Usage = {
+    ...prev, // engine-authored extras on the run row (the judge ledger) survive the merge
     input: prev.input + result.usage.input,
     output: prev.output + result.usage.output,
     cacheRead: prev.cacheRead + result.usage.cacheRead,

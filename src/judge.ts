@@ -87,10 +87,10 @@ export const TOOL_DEFAULTS: JudgeToolRails["budget"] = {
 export const JUDGE_DEFAULTS = { batch: 5, max_rows: 200 } as const;
 /** Caps on what one request carries: the state is what leaves the box. */
 export const ASK_CHARS = 2_000;
-export const ROW_CHARS = 4_000;
+export const ROW_CHARS = 6_000;
 const LEAF_CHARS = 1_000;
 const ITEM_CHARS = 300;
-const ARRAY_ITEMS = 12;
+const ARRAY_ITEMS = 20;
 const BATCH_MAX = 20;
 const ROWS_MAX = 500;
 const FILE_MAX_BYTES = 100_000;
@@ -255,6 +255,10 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
   if (v.columns !== undefined && !isPath(v.columns)) throw at("columns must be a dot path");
   if (!Array.isArray(v.row_fields) || !v.row_fields.length || !v.row_fields.every(isPath))
     throw at("row_fields must be a non-empty array of dot paths");
+  {
+    const coll = keyCollisions(v.row_fields as string[]);
+    if (coll.length) throw at(`row_fields collide after flattening: ${coll.join(", ")}`);
+  }
   const ask = parseAsk(v.ask, at);
   if (!isObj(v.questions) || !Object.keys(v.questions).length)
     throw at("questions must be a non-empty object");
@@ -540,14 +544,19 @@ const WALK_NODES = 400;
 /** Scrub every string leaf of a decoded value, bounded in depth and size, and serialize. JSON
  * escaping puts a word character before a secret that follows a newline, so a scrub over the
  * serialized text misses it; the leaves are scrubbed decoded, then the text is scrubbed again. */
-function scrubDeep(v: unknown, budget: { nodes: number }, depth = 0): unknown {
-  if (--budget.nodes < 0 || depth > WALK_DEPTH) return "[omitted]";
+function scrubDeep(v: unknown, budget: { nodes: number; omitted: boolean }, depth = 0): unknown {
+  if (--budget.nodes < 0 || depth > WALK_DEPTH) {
+    budget.omitted = true;
+    return "[omitted]";
+  }
   if (typeof v === "string") return scrubText(v);
   if (v === null || typeof v !== "object") return v;
   if (Array.isArray(v)) {
     const out: unknown[] = [];
+    if (v.length > ARRAY_ITEMS) budget.omitted = true;
     for (const x of v.slice(0, ARRAY_ITEMS)) {
       if (budget.nodes <= 0) {
+        budget.omitted = true;
         out.push("[omitted]");
         break;
       }
@@ -561,6 +570,7 @@ function scrubDeep(v: unknown, budget: { nodes: number }, depth = 0): unknown {
     // Stop ENUMERATING when the budget is spent: a 3,000-key object must not be walked,
     // scrubbed and serialized whole (the walk is synchronous and blocks every lane).
     if (budget.nodes <= 0) {
+      budget.omitted = true;
       out["[omitted]"] = true;
       break;
     }
@@ -568,8 +578,14 @@ function scrubDeep(v: unknown, budget: { nodes: number }, depth = 0): unknown {
   }
   return out;
 }
-const nested = (v: unknown, n: number) =>
-  leaf(JSON.stringify(scrubDeep(v, { nodes: WALK_NODES })) ?? "", n);
+/** A nested value as scrubbed, bounded JSON text; `clipped` is set when anything was omitted
+ * on the way (depth, node budget, array length) or the text itself was clipped. */
+const nested = (v: unknown, n: number, clipped: { yes: boolean }) => {
+  const budget = { nodes: WALK_NODES, omitted: false };
+  const text = JSON.stringify(scrubDeep(v, budget)) ?? "";
+  if (budget.omitted || text.length > n) clipped.yes = true;
+  return leaf(text, n);
+};
 
 /** Bound one field's value: scalars as-is (strings scrubbed + clipped), arrays to a few clipped
  * items, objects to a clipped JSON string. Nothing nested rides unbounded or unscrubbed. */
@@ -587,22 +603,29 @@ function boundValue(v: unknown, clipped: { yes: boolean }): unknown {
         return leaf(x, ITEM_CHARS);
       }
       if (typeof x === "number" || typeof x === "boolean" || x === null) return x;
-      const s = nested(x, ITEM_CHARS);
-      if (s.endsWith("…")) clipped.yes = true;
-      return s;
+      return nested(x, ITEM_CHARS, clipped);
     });
   }
-  if (typeof v === "object") {
-    const s = nested(v, LEAF_CHARS);
-    if (s.endsWith("…")) clipped.yes = true;
-    return s;
-  }
+  if (typeof v === "object") return nested(v, LEAF_CHARS, clipped);
   return undefined;
 }
 
 /** The key a field takes in the projected state: a dot path flattened so a question can name it
  * as `rows[i].<key>` (Jev reads backticked dot paths; a literal dot in a key would not resolve). */
 export const safeKey = (f: string) => f.replace(/\[(\d+)\]/g, "_$1").replace(/\./g, "_");
+/** Fields that would share one flattened key (`person.name` and `person_name`): refused, or a
+ * question could not know which it reads. Returns the colliding pairs, empty when none. */
+export function keyCollisions(fields: readonly string[]): string[] {
+  const seen = new Map<string, string>();
+  const out: string[] = [];
+  for (const f of fields) {
+    const k = safeKey(f);
+    const other = seen.get(k);
+    if (other !== undefined && other !== f) out.push(`${other} / ${f}`);
+    seen.set(k, f);
+  }
+  return out;
+}
 /** Engine-authored keys on a projected row; never a field name. */
 export const TRUNCATED_KEY = "_truncated";
 export const CLIPPED_KEY = "_clipped";
@@ -631,6 +654,17 @@ export function projectRow(
   }
   if (clipped.length) out[CLIPPED_KEY] = clipped;
   return out;
+}
+
+/** The fields a question names (`row.<path>`) in its instructions AND its criteria. */
+export function namedFields(q: JudgeQuestion): string[] {
+  const texts = [
+    q.instructions,
+    ...Object.values(q.criteria ?? {}).filter((c): c is string => typeof c === "string"),
+  ];
+  return [
+    ...new Set(texts.flatMap((t) => [...t.matchAll(/`row\.([^`]+)`/g)].map((m) => m[1] ?? ""))),
+  ];
 }
 
 /** Bind `row` and `row.<path>` in a question to batch row `j`, with the path flattened the way
@@ -680,7 +714,7 @@ export function buildRequest(
               criteria: Object.fromEntries(
                 Object.entries(q.criteria).map(([k, v]) => [
                   k,
-                  typeof v === "string" ? scrubText(v) : v,
+                  typeof v === "string" ? bindRow(scrubText(v), j) : v,
                 ]),
               ),
             }

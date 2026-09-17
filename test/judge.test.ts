@@ -189,16 +189,16 @@ describe("state assembly", () => {
     const p = projectRow(row, ["headline", "location", "roles", "nested"]);
     expect(p.email).toBeUndefined();
     expect((p.headline as string).length).toBeLessThanOrEqual(1_001);
-    expect((p.roles as string[]).length).toBe(12);
+    expect((p.roles as string[]).length).toBe(20);
     expect((p.roles as string[])[0]?.length).toBeLessThanOrEqual(301);
     expect(typeof p.nested).toBe("string"); // clipped JSON, never a live object
     expect(JSON.stringify(p).length).toBeLessThanOrEqual(4_100);
     const big = projectRow(
-      { a: "x".repeat(3_000), b: "y".repeat(3_000), c: "z".repeat(3_000), d: "w".repeat(3_000) },
-      ["a", "b", "c", "d"],
+      Object.fromEntries(["a", "b", "c", "d", "e", "f"].map((k) => [k, k.repeat(3_000)])),
+      ["a", "b", "c", "d", "e", "f"],
     );
-    expect(big.c).toBeDefined();
-    expect(big.d).toBeUndefined(); // over the row cap: the field is dropped whole, and flagged
+    expect(big.e).toBeDefined();
+    expect(big.f).toBeUndefined(); // over the 6,000-char row cap: the field is dropped whole, and flagged
     expect(big._truncated).toBe(true);
   });
 

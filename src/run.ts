@@ -17,7 +17,13 @@ import { listArtifacts, readArtifact, readTodo, searchHistory, writeTodo } from 
 import { type Events, emitUtilityCall, type Spine } from "./events";
 import { expandImageMarkers } from "./files";
 import { hydrate, type RecalledMemory, recallAgentMemory } from "./hydrate";
-import type { JudgeLane, JudgeToolRails } from "./judge";
+import {
+  type JudgeLane,
+  type JudgeToolRails,
+  outboundChars,
+  resolveAsk,
+  resolveRows,
+} from "./judge";
 import { runJudgeTool } from "./judge-tool";
 import type { Policy } from "./policy";
 import { renderPolicy } from "./policy";
@@ -507,22 +513,29 @@ export async function executeRun(
       const cap = deps.judgeTool?.budget.max_cost_per_run_usd ?? Number.POSITIVE_INFINITY;
       if (!Number.isFinite(usd) || usd < 0) return 0;
       if (usd > cap - judgeUsd) return 0;
-      if (usd > remainingBudget().maxCostUsd) return 0;
+      // The run's own ceiling, net of every outstanding reservation (research children hold
+      // theirs in `reservedCost`; a judge reservation joins the same pool so neither side can
+      // read the remainder the other already holds).
+      if (usd > remainingBudget().maxCostUsd - reservedCost) return 0;
       judgeUsd += usd;
+      reservedCost += usd;
+      // Charged at reservation time: a crash between here and settle leaves the estimate on
+      // the run's cost (conservative), never a free request.
+      addUsage(usage, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, costUsd: usd });
       persistJudgeUsd();
       return usd;
     },
     settle: (granted, charged) => {
       judgeUsd += charged - granted;
-      if (charged > 0)
-        addUsage(usage, {
-          input: 0,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          total: 0,
-          costUsd: charged,
-        });
+      reservedCost -= granted;
+      addUsage(usage, {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        total: 0,
+        costUsd: charged - granted,
+      });
       persistJudgeUsd();
     },
   };
@@ -1959,9 +1972,19 @@ async function execCall(
   if (deps.judge && judgePolicy && preCapForJudge !== undefined) {
     // Admission through the run's shared rail: an upper bound on the state (the result itself)
     // plus the questions, or the lane abstains for this result.
-    const shadowEstimate =
-      ((preCapForJudge.length + JSON.stringify(judgePolicy.questions).length * 40) / 3) *
-      ((deps.judgePricePerMtok ?? 0) / 1e6);
+    const shadowEstimate = (() => {
+      try {
+        const rows = resolveRows(JSON.parse(preCapForJudge), judgePolicy);
+        const ask = resolveAsk(judgePolicy.ask, runInputOf(run));
+        if (!rows || ask === undefined) return 0; // judge() will skip shape / no_ask
+        return (
+          (outboundChars(judgePolicy, ask, rows.slice(0, judgePolicy.max_rows)) / 3) *
+          ((deps.judgePricePerMtok ?? 0) / 1e6)
+        );
+      } catch {
+        return 0;
+      }
+    })();
     const granted = ctx.judgeRail ? ctx.judgeRail.reserve(shadowEstimate) : shadowEstimate;
     if (ctx.judgeRail && granted < shadowEstimate) {
       events.emit("judge.decision", spine, {

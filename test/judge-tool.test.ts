@@ -184,11 +184,89 @@ describe("projection keys and binding", () => {
       ["person.name", "roles", "headline"],
     );
     expect(p.person_name).toBe("Ann");
-    expect((p.roles as unknown[]).length).toBe(12);
+    expect((p.roles as unknown[]).length).toBe(20);
     expect(p._clipped).toEqual(["roles"]);
     expect(bindRow("Is `row.person.name` French? Look at `row`.", 2)).toBe(
       "Is `rows[2].person_name` French? Look at `rows[2]`.",
     );
+  });
+});
+
+describe("round 3 edges", () => {
+  test("flattened-key collisions are refused; criteria references bind and count as dependencies; nested clipping is flagged", async () => {
+    const r = rails();
+    expect(() =>
+      parseJudgeToolArgs(
+        {
+          ...BASE,
+          judge_fields: ["person.name", "person_name"],
+          questions: { q: { instructions: "x" } },
+          combine: undefined,
+        },
+        r,
+      ),
+    ).toThrow("collide after flattening");
+    expect(() =>
+      parseJudgeFile(
+        JSON.stringify({
+          version: 1,
+          policies: {
+            p: {
+              on: "tool.result",
+              tool: "t",
+              rows: "r",
+              row_fields: ["a.b", "a_b"],
+              ask: { literal: "x" },
+              questions: { q: { instructions: "x" } },
+            },
+          },
+        }),
+      ),
+    ).toThrow("collide after flattening");
+    // a reference inside criteria is a dependency too
+    expect(() =>
+      parseJudgeToolArgs(
+        {
+          ...BASE,
+          questions: {
+            q: {
+              instructions: "Is it an SDR?",
+              criteria: { true: "`row.location` is US", false: "no" },
+            },
+          },
+          combine: undefined,
+        },
+        r,
+      ),
+    ).toThrow('question "q" names row.location');
+    const fc = fakeClient(TABLE);
+    const l = new JudgeLane({ policies: [], client: fc.client, pricePerMtok: 1, model: "m" });
+    const { env: e } = env(l);
+    await runJudgeTool(
+      {
+        ...BASE,
+        questions: {
+          is_sdr: {
+            instructions: "Is it an SDR?",
+            criteria: { true: "`row.roles` shows SDR", false: "no" },
+          },
+        },
+        combine: { all: ["is_sdr"] },
+        return: "counts",
+      },
+      e,
+    );
+    expect(JSON.stringify(fc.requests[0]?.questions)).toContain("`rows[0].roles`");
+    // nested arrays past the item cap, and deep omissions, count as clipped
+    const p = projectRow({ x: { items: Array.from({ length: 30 }, (_, i) => i) } }, ["x"]);
+    expect(p._clipped).toEqual(["x"]);
+    const deep = projectRow(
+      {
+        y: Array.from({ length: 5 }, () => ({ z: Array.from({ length: 200 }, (_, i) => ({ i })) })),
+      },
+      ["y"],
+    );
+    expect(deep._clipped).toEqual(["y"]);
   });
 });
 
@@ -393,7 +471,7 @@ describe("runJudgeTool", () => {
     // a field pushed past the 4,000-char row cap is incomplete
     const big = [
       {
-        roles: Array.from({ length: 12 }, () => "r".repeat(300)),
+        roles: Array.from({ length: 20 }, () => "r".repeat(300)),
         location: "l".repeat(1_500),
         education: ["BS 2024"],
       },

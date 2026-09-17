@@ -23,6 +23,8 @@ import {
   type JudgePolicy,
   type JudgeQuestion,
   type JudgeToolRails,
+  keyCollisions,
+  namedFields,
   outboundChars,
   parseQuestions,
   projectRow,
@@ -69,11 +71,6 @@ export type JudgeToolEnv = {
   pricePerMtok: number;
 };
 
-/** The fields a question names (`row.<field>`). */
-export function namedFields(q: JudgeQuestion): string[] {
-  return [...new Set([...q.instructions.matchAll(/`row\.([^`]+)`/g)].map((m) => m[1] ?? ""))];
-}
-
 /** Validate the shape of the agent's arguments. Field lists are validated separately, against the
  * RESOLVED source (`validateFields`), because the source decides which list applies. */
 export function parseJudgeToolArgs(
@@ -104,6 +101,13 @@ export function parseJudgeToolArgs(
   const judge_fields = list(raw.judge_fields, "judge_fields");
   const return_fields =
     raw.return_fields === undefined ? undefined : list(raw.return_fields, "return_fields");
+  for (const [name, v] of [
+    ["judge_fields", judge_fields],
+    ["return_fields", return_fields ?? []],
+  ] as const) {
+    const coll = keyCollisions(v);
+    if (coll.length) throw fail(`${name} collide after flattening: ${coll.join(", ")}`);
+  }
   const questions = parseQuestions(raw.questions, rails.budget.max_questions);
   // A question may only name fields the judge is given: a dependency outside judge_fields would
   // be silently unanswerable, which is how a "no" gets manufactured from missing evidence.
