@@ -85,6 +85,13 @@ Fields:
   zipped into objects with the header found at `columns`, default `<path>_columns`, so the
   allowlist can address them. Own-property traversal only; prototype segments are rejected.
   Anything else is skipped (`skipped: shape`).
+- `bulk`: optional, a dot path into the result. When it resolves truthy on a result, every row
+  element is read as a MATCH LIST (a bulk endpoint answers one list per requested id: objects at
+  the slim tiers, tuples at the columnar ones): one match is the row, zero or several matches is
+  an empty row that keeps its index and abstains unsent. Declared by the producer (Aperture sets
+  `payload._bulk` on `kitchen-sink/bulk/profile` pages), never inferred from shape: a one-column
+  tuple holding an array is byte-identical to a match list, and a guess would judge corrupted
+  evidence where the right answer is to abstain.
 - `row_fields`: required, non-empty, the dot paths copied from each row into the state.
   Nothing else leaves the box. Each value is bounded (1,000 chars per string, 12 items per
   array with 300 chars each, objects as clipped JSON), the whole row under 4,000 chars; a
@@ -121,7 +128,13 @@ journal without re-judging. The judge sees the redacted PRE-cap result (the whol
 not the elided middle). Inside `JudgeLane.judge`:
 
 1. Cooldown check, ask resolution, JSON parse, `rows` path; any mismatch skips with a named
-   reason and no request.
+   reason and no request. A row on which no `row_field` resolves is never sent (it would reach
+   the judge as `{}` and come back with a score about nothing): it abstains as `rows_empty`
+   (inside `rows_abstained`, exported), batches carry the original indices, and a page of
+   nothing but empty rows is `skipped: "empty"`. `delta judge test <fixture.json>` shows all of
+   this with no network: the policy matched, the ask as the judge reads it, the rows, the
+   fields absent on that tier, the reserve and the exact first request, scrubbed like a daemon
+   event.
 2. Batches of `batch` rows. Each request carries `{ask, rows}` with every string scrubbed at
    the leaf (registered secrets and secret-shaped text) BEFORE clipping, then bounded; one
    Noul question per row per policy question.
