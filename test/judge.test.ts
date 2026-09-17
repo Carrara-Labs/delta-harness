@@ -214,8 +214,9 @@ describe("state assembly", () => {
     };
     const awkward =
       ' {"output": {"data": [{"a":1e2,"b":"\\u00e9"},{"9":1}], "next": 12345678901234567890}} ';
-    const out = tagResult(awkward, policy, d);
-    expect(out).toBeDefined();
+    const o = tagResult(awkward, policy, d);
+    expect("text" in o).toBe(true);
+    const out = "text" in o ? o.text : undefined;
     // the original bytes survive verbatim after the spliced block
     const cut = out!.indexOf(",");
     expect(out!.startsWith(' {"_judge":')).toBe(true);
@@ -229,13 +230,12 @@ describe("state assembly", () => {
     expect(out!).toContain("12345678901234567890");
     expect(cut).toBeGreaterThan(0);
     // empty object, array, already tagged, not JSON, nothing judged
-    expect(tagResult("{}", policy, d)).toBe(
-      `{"_judge":${JSON.stringify(JSON.parse(tagResult("{}", policy, d)!)._judge)}}`,
-    );
-    expect(tagResult("[1,2]", policy, d)).toBeUndefined();
-    expect(tagResult('{"_judge":1,"x":2}', policy, d)).toBeUndefined();
-    expect(tagResult("{not json", policy, d)).toBeUndefined();
-    expect(tagResult('{"x":1}', policy, { ...d, rows_judged: 0 })).toBeUndefined();
+    const emptyTag = tagResult("{}", policy, d);
+    expect("text" in emptyTag && JSON.parse(emptyTag.text)._judge.rows).toBe(4);
+    expect(tagResult("[1,2]", policy, d)).toEqual({ reason: "shape" });
+    expect(tagResult('{"_judge":1,"x":2}', policy, d)).toEqual({ reason: "shape" });
+    expect(tagResult("{not json", policy, d)).toEqual({ reason: "shape" });
+    expect(tagResult('{"x":1}', policy, { ...d, rows_judged: 0 })).toEqual({ reason: "nothing" });
     // full precision at the edge, and the shadow rule across several thresholds
     const edge = {
       ...d,
@@ -247,7 +247,9 @@ describe("state assembly", () => {
         [2, { fits: 0.31 }],
       ] as [number, Record<string, number>][],
     };
-    expect(JSON.parse(tagResult('{"x":1}', policy, edge)!)._judge).toMatchObject({
+    expect(
+      JSON.parse((tagResult('{"x":1}', policy, edge) as { text: string }).text)._judge,
+    ).toMatchObject({
       matched: [1, 2],
       rejected: [0],
       unknown: [],
@@ -261,7 +263,7 @@ describe("state assembly", () => {
         [2, { fits: 0.9 }],
       ] as [number, Record<string, number>][],
     };
-    const b = JSON.parse(tagResult('{"x":1}', two, multi)!)._judge;
+    const b = JSON.parse((tagResult('{"x":1}', two, multi) as { text: string }).text)._judge;
     expect(b.rejected).toEqual([0]); // below EVERY threshold
     expect(b.matched).toEqual([1, 2]); // one question above (a missing score is not a below)
     // the block must survive a cap whole: too many rows for the bound, nothing is tagged
@@ -271,8 +273,8 @@ describe("state assembly", () => {
       rows_judged: 1,
       row_scores: [[0, { fits: 0.9 }]] as [number, Record<string, number>][],
     };
-    expect(tagResult('{"x":1}', policy, big)).toBeUndefined();
-    expect(tagResult('{"x":1}', policy, big, 100_000)).toBeDefined();
+    expect(tagResult('{"x":1}', policy, big)).toEqual({ reason: "cap" });
+    expect("text" in tagResult('{"x":1}', policy, big, 100_000)).toBe(true);
     // leading whitespace counts toward the head the cap keeps
     const small = {
       ...d,
@@ -281,8 +283,12 @@ describe("state assembly", () => {
       row_scores: [[0, { fits: 0.9 }]] as [number, Record<string, number>][],
     };
     const padded = `${" ".repeat(900)}{"x":1}`;
-    expect(tagResult(padded, policy, small, 1000)).toBeUndefined();
-    expect(tagResult(padded, policy, small, 2000)).toBeDefined();
+    expect(tagResult(padded, policy, small, 1000)).toEqual({ reason: "cap" });
+    expect("text" in tagResult(padded, policy, small, 2000)).toBe(true);
+    // a page sized just under the result cap is never pushed over it by the splice
+    const page = `{"data":"${"x".repeat(1_000)}"}`;
+    expect(tagResult(page, policy, small, 8_000, 1_100)).toEqual({ reason: "cap" });
+    expect("text" in tagResult(page, policy, small, 8_000, 2_000)).toBe(true);
   });
 
   test("getPath walks own properties and indices only", () => {

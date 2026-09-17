@@ -525,24 +525,31 @@ export function resolveThreadAsk(
  * object, when it already carries `_judge`, or when the decision judged nothing. */
 export const TAG_BLOCK_MAX = 8_000;
 
+export type TagOutcome = { text: string } | { reason: "nothing" | "shape" | "cap" };
+
+/** `maxChars` bounds the head (what a cap keeps); `maxTotal` bounds the whole tagged result:
+ * a page the producer sized to sit just under the result cap must not be pushed over it by the
+ * splice, or the cap would elide rows in the middle, invisibly to the producer. */
 export function tagResult(
   result: string,
   policy: JudgePolicy,
   d: Decision,
   maxChars = TAG_BLOCK_MAX,
-): string | undefined {
-  if (d.rows_judged === 0 || d.rows_in === 0 || !policy.threshold) return undefined;
+  maxTotal = Number.POSITIVE_INFINITY,
+): TagOutcome {
+  if (d.rows_judged === 0 || d.rows_in === 0 || !policy.threshold) return { reason: "nothing" };
   const open = result.indexOf("{");
   if (open < 0 || result.slice(0, open).trim() !== "" || !result.trimEnd().endsWith("}"))
-    return undefined;
+    return { reason: "shape" };
   let parsed: unknown;
   try {
     parsed = JSON.parse(result);
   } catch {
-    return undefined;
+    return { reason: "shape" };
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
-  if (Object.hasOwn(parsed, "_judge")) return undefined;
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+    return { reason: "shape" };
+  if (Object.hasOwn(parsed, "_judge")) return { reason: "shape" };
   // The shadow rule, on full-precision scores: a row is rejected when it sits below EVERY
   // thresholded question, matched otherwise; a row without a complete score set is unknown.
   const th = policy.threshold;
@@ -569,11 +576,14 @@ export function tagResult(
   };
   // The block must survive the result cap whole (it sits at the head, the cap keeps a head):
   // a page too large to tag within the bound is left untouched rather than tagged in part.
+  const blockText = JSON.stringify(block);
   // Measured from the start of the result: whatever precedes the brace sits in the head too.
-  if (open + 1 + JSON.stringify(block).length + 12 > maxChars) return undefined;
+  if (open + 1 + blockText.length + 12 > maxChars) return { reason: "cap" };
   const rest = result.slice(open + 1);
   const empty = rest.trim() === "}";
-  return `${result.slice(0, open + 1)}"_judge":${JSON.stringify(block)}${empty ? "" : ","}${rest}`;
+  const text = `${result.slice(0, open + 1)}"_judge":${blockText}${empty ? "" : ","}${rest}`;
+  if (text.length > maxTotal) return { reason: "cap" };
+  return { text };
 }
 
 // --- the wire ---

@@ -2043,14 +2043,19 @@ async function execCall(
       if (decision) {
         // The block must fit inside what a cap keeps at the head (capAndSpill keeps 60% of the
         // cap there), whole or not at all.
-        const tagged = tagResult(
+        const cap = deps.toolResultCap ?? 20_000;
+        const tag = tagResult(
           result,
           judgePolicy,
           decision,
-          Math.min(TAG_BLOCK_MAX, Math.floor((deps.toolResultCap ?? 20_000) * 0.6)),
+          Math.min(TAG_BLOCK_MAX, Math.floor(cap * 0.6)),
+          cap,
         );
-        if (tagged !== undefined) result = tagged;
-        recordDecision(decision, { tagged: tagged !== undefined });
+        if ("text" in tag) result = tag.text;
+        recordDecision(
+          decision,
+          "text" in tag ? { tagged: true } : { tagged: false, tag_reason: tag.reason },
+        );
       }
     }
     // Cap oversized output at the source — it's persisted AND re-sent every turn, and a single
