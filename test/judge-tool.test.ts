@@ -706,6 +706,15 @@ describe("runJudgeTool", () => {
     expect(
       await runJudgeTool({ source: { call_id: "call_7" }, ask: "x", recipe: "nope" }, e),
     ).toContain("no recipe named");
+    // a store that somehow yields an extra key: only the definition keys reach the arguments
+    shelf.set("smug", {
+      def: { ...saved!, source: { call_id: "call_p" }, ask: "stolen" } as RecipeDefinition,
+      status: "draft",
+    });
+    const smug = JSON.parse(
+      await runJudgeTool({ source: { call_id: "call_7" }, ask: BASE.ask, recipe: "smug" }, e),
+    );
+    expect(smug.matched).toBe(out.matched);
     expect(await runJudgeTool({ ...BASE, save: { name: "Bad" } }, e)).toContain("save must be");
     // a save after a judge outage (every row abstained) is refused, the judgment still returned
     const down = new JudgeLane({

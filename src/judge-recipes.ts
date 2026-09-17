@@ -5,7 +5,17 @@
 // for its author run (`drafts: own`), for every run (`all`) or for none. The hash is recomputed
 // from the normalized definition on every load; the file's own claims are never trusted.
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import {
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import type { JudgeQuestion, JudgeToolRails } from "./judge";
 
@@ -24,6 +34,15 @@ export type RecipeDefinition = {
   threshold: number;
   return: "matches" | "scores" | "counts";
 };
+
+export const DEFINITION_KEYS: ReadonlySet<string> = new Set([
+  "judge_fields",
+  "return_fields",
+  "questions",
+  "combine",
+  "threshold",
+  "return",
+]);
 
 export type RecipeFile = {
   schema_version: 1;
@@ -126,6 +145,10 @@ export function parseRecipeFile(raw: string, expectName: string): RecipeFile {
     throw fail("purpose must be a short string");
   const d = v.definition;
   if (!isObj(d)) throw fail("definition missing");
+  // Only the hashed keys may exist: an extra key would ride into the tool's arguments
+  // unhashed (a `source` or an `ask` smuggled in a file).
+  for (const k of Object.keys(d))
+    if (!DEFINITION_KEYS.has(k)) throw fail(`definition: unknown key "${k}"`);
   const strs = (x: unknown) => Array.isArray(x) && x.every((s) => typeof s === "string");
   if (!strs(d.judge_fields) || !(d.judge_fields as string[]).length)
     throw fail("definition.judge_fields must be a non-empty string array");
@@ -201,9 +224,27 @@ export function fsRecipeStore(
   stamp: { model: string; engine: string; now?: () => Date },
 ): RecipeStore {
   const dir = resolve(workspace, RECIPE_DIR);
+  // The shelf is a real directory inside the workspace: a symlinked `skills` or `skills/judge`
+  // (or a symlinked file) would let a save land outside the guard, so it is refused whole.
+  const noLink = (p: string) => {
+    let st: ReturnType<typeof lstatSync> | undefined;
+    try {
+      st = lstatSync(p);
+    } catch {
+      return; // absent is fine: created on first save
+    }
+    if (st.isSymbolicLink()) throw new Error(`recipe shelf: ${p} is a symlink; refusing`);
+  };
+  const assertShelf = () => {
+    noLink(resolve(workspace, "skills"));
+    noLink(dir);
+  };
   const pathOf = (name: string) => {
     if (!RECIPE_NAME.test(name)) throw new Error(`recipe name must match ${RECIPE_NAME.source}`);
-    return join(dir, `${name}.json`);
+    assertShelf();
+    const p = join(dir, `${name}.json`);
+    noLink(p);
+    return p;
   };
   const read = (name: string): { file: RecipeFile; hash: string } | null => {
     const p = pathOf(name);
@@ -266,18 +307,30 @@ export function fsRecipeStore(
       const body = JSON.stringify(file, null, 2);
       if (body.length > RECIPE_FILE_MAX) throw new Error("recipe too large to save");
       mkdirSync(dir, { recursive: true });
-      // Atomic: a temp file then a rename, and a fresh name is created exclusively so two
-      // concurrent saves cannot both win.
+      assertShelf();
+      // Publication is atomic and never leaves a placeholder: the body is written to a temp
+      // file, then a fresh name is LINKED into place (fails if the name appeared meanwhile,
+      // nothing half-written is ever visible) and a revision is renamed over the old file.
+      // Saves are synchronous, so within the daemon they cannot interleave; one daemon owns a
+      // workspace, so no second writer exists by deployment.
       const tmp = `${p}.${process.pid}.${Date.now()}.tmp`;
       writeFileSync(tmp, body, { flag: "wx" });
-      if (!existing) {
+      try {
+        if (existing) renameSync(tmp, p);
+        else {
+          try {
+            linkSync(tmp, p);
+          } catch {
+            throw new Error(`recipe "${name}" was created concurrently; use a new name`);
+          }
+        }
+      } finally {
         try {
-          writeFileSync(p, "", { flag: "wx" });
+          unlinkSync(tmp);
         } catch {
-          throw new Error(`recipe "${name}" was created concurrently; use a new name`);
+          // already renamed away
         }
       }
-      renameSync(tmp, p);
       return { hash: recipeHash(norm) };
     },
     list() {

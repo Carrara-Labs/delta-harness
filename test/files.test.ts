@@ -226,6 +226,10 @@ describe("move / delete / grep", () => {
     // Moving/deleting a fixed operator file is refused too.
     writeFileSync(join(ws, "POLICY.md"), "operator words");
     expect(await run("delete_file", { path: "POLICY.md" })).toContain("operator-owned");
+    // the judge shelf and its ancestor cannot be moved or deleted around the guard
+    expect(await run("move_file", { from: "skills", to: "tmp" })).toContain("operator-owned");
+    expect(await run("move_file", { from: "skills/judge", to: "tmp" })).toContain("operator-owned");
+    expect(await run("delete_file", { path: "skills/judge" })).toContain("operator-owned");
     writeFileSync(join(ws, "innocent.md"), "x");
     expect(await run("move_file", { from: "innocent.md", to: "vocab.json" })).toContain(
       "operator-owned",

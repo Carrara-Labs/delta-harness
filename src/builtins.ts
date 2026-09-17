@@ -148,7 +148,9 @@ function fileClass(workspace: string, abs: string): "self" | "operator" | "reser
   if (FIXED_OPERATOR_FILES.has(rel)) return "operator";
   // The judge recipe shelf: written only by the engine's save path (the loader boundary the
   // draft-versus-promoted distinction depends on); readable, so the agent can review its own.
-  if (rel === "skills/judge" || rel.startsWith("skills/judge/")) return "operator";
+  // Its ancestors too: moving or deleting `skills` would carry the shelf out of the guard.
+  if (rel === "skills" || rel === "skills/judge" || rel.startsWith("skills/judge/"))
+    return "operator";
   if (
     rel === ".env" ||
     rel.startsWith(".env.") ||

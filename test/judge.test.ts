@@ -878,6 +878,11 @@ describe("exporter consent", () => {
         input_tokens: 120,
         latency_ms: 300,
         model: "jev-1.13.0",
+        recipe: "alice-hiv-positive",
+        recipe_hash: "a".repeat(64),
+        effective_hash: "b".repeat(64),
+        recipe_status: "draft",
+        recipe_adapted: false,
       },
     );
     const received: Record<string, unknown>[] = [];
@@ -910,6 +915,8 @@ describe("exporter consent", () => {
       cost_usd: 0.00001,
       input_tokens: 120,
       latency_ms: 300,
+      recipe_status: "draft",
+      recipe_adapted: false,
       model: "jev-1.13.0",
     });
   });

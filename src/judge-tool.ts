@@ -242,7 +242,10 @@ export async function runJudgeTool(
       const loaded = env.recipes.load(raw.recipe);
       const { recipe: _r, ...rest } = raw;
       const adapted = DEF_KEYS.some((k) => rest[k] !== undefined);
-      effective = { ...loaded.definition, ...rest };
+      const base: Record<string, unknown> = {};
+      for (const k of DEF_KEYS)
+        if (loaded.definition[k] !== undefined) base[k] = loaded.definition[k];
+      effective = { ...base, ...rest };
       recipe = { name: loaded.name, hash: loaded.hash, status: loaded.status, adapted };
     } catch (e) {
       return `[tool error] judge: ${e instanceof Error ? e.message : String(e)}`;

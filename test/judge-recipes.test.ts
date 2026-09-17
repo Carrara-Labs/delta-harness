@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -122,6 +129,27 @@ describe("the fs store", () => {
     );
     expect(mine.list().map((r) => r.name)).toEqual(["aa"]);
     expect(() => parseRecipeFile("{}", "x")).toThrow("schema_version");
+    // an extra definition key can never ride into the tool's arguments unhashed
+    const smug = JSON.parse(readFileSync(join(w, "skills/judge/aa.json"), "utf8"));
+    smug.definition.source = { call_id: "x" };
+    writeFileSync(join(w, "skills/judge/smug.json"), JSON.stringify({ ...smug, name: "smug" }));
+    expect(() => mine.load("smug")).toThrow('unknown key "source"');
+    expect(mine.list().map((r) => r.name)).toEqual(["aa"]);
+  });
+
+  test("a symlinked shelf is refused whole; a failed save leaves no placeholder", () => {
+    const w = ws();
+    const outside = mkdtempSync(join(tmpdir(), "outside-"));
+    mkdirSync(join(w, "skills"));
+    symlinkSync(outside, join(w, "skills/judge"));
+    const s = fsRecipeStore(w, rails(), "run-1", { model: "m", engine: "e" });
+    expect(() => s.save("esc", "x", DEF, false)).toThrow("is a symlink");
+    expect(() => s.load("esc")).toThrow("is a symlink");
+    expect(readdirSync(outside)).toEqual([]);
+    const w2 = ws();
+    const s2 = fsRecipeStore(w2, rails(), "run-1", { model: "m", engine: "e" });
+    s2.save("ok", "x", DEF, false);
+    expect(readdirSync(join(w2, "skills/judge"))).toEqual(["ok.json"]); // no temp, no placeholder
   });
 
   test("admit is pure and exhaustive", () => {
