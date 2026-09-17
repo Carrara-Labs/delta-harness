@@ -711,10 +711,13 @@ describe("runJudgeTool", () => {
       def: { ...saved!, source: { call_id: "call_p" }, ask: "stolen" } as RecipeDefinition,
       status: "draft",
     });
-    const smug = JSON.parse(
-      await runJudgeTool({ source: { call_id: "call_7" }, ask: BASE.ask, recipe: "smug" }, e),
+    // with the argument OMITTED, the smuggled value must not fill it in
+    expect(await runJudgeTool({ ask: BASE.ask, recipe: "smug" }, e)).toContain(
+      "source is required",
     );
-    expect(smug.matched).toBe(out.matched);
+    expect(await runJudgeTool({ source: { call_id: "call_7" }, recipe: "smug" }, e)).toContain(
+      "ask must be",
+    );
     expect(await runJudgeTool({ ...BASE, save: { name: "Bad" } }, e)).toContain("save must be");
     // a save after a judge outage (every row abstained) is refused, the judgment still returned
     const down = new JudgeLane({

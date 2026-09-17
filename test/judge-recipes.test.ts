@@ -145,6 +145,21 @@ describe("the fs store", () => {
     const s = fsRecipeStore(w, rails(), "run-1", { model: "m", engine: "e" });
     expect(() => s.save("esc", "x", DEF, false)).toThrow("is a symlink");
     expect(() => s.load("esc")).toThrow("is a symlink");
+    expect(() => s.list()).toThrow("is a symlink");
+    expect(readdirSync(outside)).toEqual([]);
+    // a symlinked `skills` and a symlinked recipe file are refused the same way, on every path
+    const w3 = ws();
+    symlinkSync(outside, join(w3, "skills"));
+    const s3 = fsRecipeStore(w3, rails(), "run-1", { model: "m", engine: "e" });
+    expect(() => s3.save("esc", "x", DEF, false)).toThrow("is a symlink");
+    expect(() => s3.list()).toThrow("is a symlink");
+    const w4 = ws();
+    const s4 = fsRecipeStore(w4, rails(), "run-1", { model: "m", engine: "e" });
+    s4.save("real", "x", DEF, false);
+    symlinkSync(join(outside, "elsewhere.json"), join(w4, "skills/judge/link.json"));
+    expect(() => s4.load("link")).toThrow("is a symlink");
+    expect(() => s4.save("link", "x", DEF, false)).toThrow("is a symlink");
+    expect(() => s4.list()).toThrow("is a symlink");
     expect(readdirSync(outside)).toEqual([]);
     const w2 = ws();
     const s2 = fsRecipeStore(w2, rails(), "run-1", { model: "m", engine: "e" });

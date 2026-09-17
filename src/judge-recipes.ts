@@ -314,8 +314,8 @@ export function fsRecipeStore(
       // Saves are synchronous, so within the daemon they cannot interleave; one daemon owns a
       // workspace, so no second writer exists by deployment.
       const tmp = `${p}.${process.pid}.${Date.now()}.tmp`;
-      writeFileSync(tmp, body, { flag: "wx" });
       try {
+        writeFileSync(tmp, body, { flag: "wx" });
         if (existing) renameSync(tmp, p);
         else {
           try {
@@ -334,6 +334,7 @@ export function fsRecipeStore(
       return { hash: recipeHash(norm) };
     },
     list() {
+      assertShelf();
       let names: string[];
       try {
         names = readdirSync(dir)
@@ -349,7 +350,8 @@ export function fsRecipeStore(
         let got: { file: RecipeFile; hash: string } | null;
         try {
           got = read(name);
-        } catch {
+        } catch (e) {
+          if (e instanceof Error && e.message.includes("is a symlink")) throw e; // refused whole
           continue; // a malformed file is not on the shelf
         }
         if (!got) continue;
