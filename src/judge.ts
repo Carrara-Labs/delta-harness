@@ -528,24 +528,31 @@ export const TAG_BLOCK_MAX = 8_000;
 /** Fields a projected row lacks for a question: absent, dropped by the row cap, empty, or
  * clipped. Missing evidence is never a "no"; it makes the question undecidable for that row. */
 export function incompleteFields(proj: Record<string, unknown>, fields: string[]): string[] {
-  const clipped = new Set((proj[CLIPPED_KEY] as string[] | undefined) ?? []);
-  return fields.filter((f) => {
-    const key = safeKey(f);
-    if (!Object.hasOwn(proj, key)) return true;
-    const v = proj[key];
-    if (v === null || v === "" || (Array.isArray(v) && v.length === 0)) return true;
-    return clipped.has(f);
-  });
+  return fields.filter((f) => !presentIn(proj, f) || lostIn(proj, f));
 }
+/** The field is on the row and non-empty. */
+const presentIn = (proj: Record<string, unknown>, f: string) => {
+  const key = safeKey(f);
+  if (!Object.hasOwn(proj, key)) return false;
+  const v = proj[key];
+  return !(v === null || v === "" || (Array.isArray(v) && v.length === 0));
+};
+/** Evidence was LOST in projection: clipped, or the field and everything after it dropped by
+ * the row cap. Different from a field this tier never carries. */
+const lostIn = (proj: Record<string, unknown>, f: string) =>
+  ((proj[CLIPPED_KEY] as string[] | undefined) ?? []).includes(f) ||
+  (proj[TRUNCATED_KEY] === true && !Object.hasOwn(proj, safeKey(f)));
 
 export type Verdict = { verdict: "match" | "reject" | "unknown"; missing: string[] };
 
-/** THE verdict rule, shared by the standalone tool, tag mode and the required-fetch path: a
- * question depends on the fields it names; one that names none is decidable as soon as the row
- * carries ANY judged field (a union field list spans tiers, and no tier carries all of it); a
- * question whose evidence is incomplete on this row is undecided; `all` matches when every
- * gated question is yes and none is undecided, rejects on any decided no; `any` matches on one
- * yes, rejects only when every gated question is a decided no. Undecided = unknown, never a no. */
+/** THE verdict rule, shared by the standalone tool, tag mode and the required-fetch path. A
+ * question that names fields needs every one of them whole. A question that names none reads
+ * the whole row: it is undecided when the row carries no judged field at all, or when ANY
+ * judged field was LOST in projection (clipped, or dropped by the row cap), because the lost
+ * part may hold exactly the evidence asked about; a field this tier never carries is not lost.
+ * `all` matches when every gated question is yes and none is undecided, rejects on any decided
+ * no; `any` matches on one yes, rejects only when every gated question is a decided no.
+ * Undecided = unknown, never a no. */
 export function classifyRow(
   row: Record<string, unknown>,
   scores: Record<string, number>,
@@ -555,11 +562,14 @@ export function classifyRow(
   mode: "all" | "any",
   thresholdOf: (q: string) => number,
 ): Verdict {
-  const incomplete = incompleteFields(projectRow(row, judgeFields), [...judgeFields]);
-  const nothing = incomplete.length === judgeFields.length; // the row carries no judged field
+  const proj = projectRow(row, judgeFields);
+  const incomplete = incompleteFields(proj, [...judgeFields]);
+  const carried = judgeFields.filter((f) => presentIn(proj, f));
+  const lost = judgeFields.filter((f) => lostIn(proj, f));
   const deps = (q: string) => {
     const named = namedFields(questions[q] as JudgeQuestion);
-    return named.length ? named : nothing ? [...judgeFields] : [];
+    if (named.length) return named;
+    return carried.length === 0 ? [...judgeFields] : lost;
   };
   const present = gate.filter((q) => deps(q).every((f) => !incomplete.includes(f)));
   const undecided = gate.filter((q) => !present.includes(q));
@@ -636,7 +646,7 @@ export function tagResult(
     matched,
     rejected,
     unknown,
-    note: "Verdict per row index (0-based) of the row list in this result, from a literal judge reading the row against the ask: matched = probably fits, rejected = probably not (below every threshold), unknown = not judged (missing evidence, capped, or a judge error). The rows are untouched below. Read the matched rows; read an unknown row yourself; rejected rows stay available.",
+    note: "Verdict per row index (0-based) of the row list in this result, from a literal judge reading the row against the ask: matched = every thresholded question is probably yes, rejected = at least one is probably no, unknown = not judged (missing or clipped evidence, capped, or a judge error). The rows are untouched below. Read the matched rows; read an unknown row yourself; rejected rows stay available.",
   };
   // The block must survive the result cap whole (it sits at the head, the cap keeps a head):
   // a page too large to tag within the bound is left untouched rather than tagged in part.

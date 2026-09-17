@@ -307,6 +307,13 @@ describe("state assembly", () => {
     const eb = JSON.parse((tagResult(thin, policy, ev) as { text: string }).text)._judge;
     expect(eb.matched).toEqual([0]);
     expect(eb.unknown).toEqual([1]);
+    // an unnamed question over a row whose judged field was CLIPPED or cap-dropped is unknown
+    // (the lost part may hold the evidence); a field this tier never carries is not lost
+    const long = "x".repeat(2_000);
+    const clippedRows = `{"output":{"data":[{"headline":"PM","roles":${JSON.stringify(Array.from({ length: 40 }, () => long))}},{"headline":"PM"}]}}`;
+    const cb = JSON.parse((tagResult(clippedRows, policy, ev) as { text: string }).text)._judge;
+    expect(cb.unknown).toEqual([0]);
+    expect(cb.matched).toEqual([1]);
     // the block must survive a cap whole: too many rows for the bound, nothing is tagged
     const big = {
       ...d,

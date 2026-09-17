@@ -374,6 +374,30 @@ describe("judge.json tool rails", () => {
     ).toThrow("must be a promoted recipe");
   });
 
+  test("an unnamed question is unknown when a judged field was clipped, decided when a field is merely absent on the tier (codex)", async () => {
+    const { env: e } = env(lane());
+    const long = "x".repeat(2_000);
+    const rows = [
+      { headline: "SDR at Glean", roles: Array.from({ length: 40 }, () => long) }, // roles clipped
+      { headline: "SDR at Glean" }, // roles absent: still decidable on the headline
+    ];
+    const out = JSON.parse(
+      await runJudgeTool(
+        {
+          source: { rows },
+          tool: "search",
+          ask: "x",
+          judge_fields: ["headline", "roles"],
+          questions: { q: { instructions: "Does `row` show any SDR experience?" } },
+          return: "counts",
+        },
+        e,
+      ),
+    );
+    expect(out.unknown).toBe(1);
+    expect(out.matched + out.rejected).toBe(1);
+  });
+
   test("recipes rails: defaults, strict keys, promoted hashes", () => {
     expect(rails().recipes).toEqual({ drafts: "own", promoted: {} });
     const withR = (recipes: unknown) =>
