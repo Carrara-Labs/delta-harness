@@ -74,7 +74,7 @@ describe("delta judge test", () => {
     expect(o.ask).toContain("founders in Europe");
     expect(o.ask).toContain("Now the user asks: founders in London");
     expect(o.ask).not.toContain("token");
-    expect(o.rows).toEqual({ resolved: 4, would_judge: 3, capped: 1, batch: 2 });
+    expect(o.rows).toEqual({ resolved: 4, would_judge: 3, empty: 0, capped: 1, batch: 2 });
     expect(o.requests).toBe(2);
     expect(o.first_request.state.rows).toEqual([
       { name: "A", headline: "founder @ x" },

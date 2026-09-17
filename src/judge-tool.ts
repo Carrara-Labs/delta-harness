@@ -363,6 +363,7 @@ export async function runJudgeTool(
     rows_in: rows.length + unprocessed,
     rows_judged: d.rows_judged,
     rows_abstained: abstained,
+    rows_empty: d.rows_empty,
     rows_capped: unprocessed,
     matched,
     rejected,
@@ -392,7 +393,12 @@ export async function runJudgeTool(
     // every unknown reference, always: a generic result spill keeps the tail readable
     ...(unknownRows.length ? { unknown_rows: unknownRows } : {}),
     ...(d.skipped
-      ? { note: `judging stopped early (${d.skipped}); abstained rows were not scored` }
+      ? {
+          note:
+            d.skipped === "empty"
+              ? "no row carried any of the judge_fields; every row is unknown"
+              : `judging stopped early (${d.skipped}); abstained rows were not scored`,
+        }
       : {}),
     cost_usd: Math.round(d.charged_usd * 1e6) / 1e6,
     model: d.model,

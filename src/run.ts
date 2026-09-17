@@ -20,6 +20,7 @@ import { hydrate, type RecalledMemory, recallAgentMemory } from "./hydrate";
 import {
   type JudgeLane,
   type JudgeToolRails,
+  liveRows,
   outboundChars,
   resolveRows,
   resolveThreadAsk,
@@ -2005,7 +2006,14 @@ async function execCall(
         const ask = resolveThreadAsk(judgePolicy.ask, runInputOf(run), priorInputs);
         if (!rows || ask === undefined) return 0; // judge() will skip shape / no_ask
         return (
-          (outboundChars(judgePolicy, ask, rows.slice(0, judgePolicy.max_rows)) / 3) *
+          (outboundChars(
+            judgePolicy,
+            ask,
+            liveRows(judgePolicy, rows.slice(0, judgePolicy.max_rows)).map(
+              (i) => rows[i] as Record<string, unknown>,
+            ),
+          ) /
+            3) *
           ((deps.judgePricePerMtok ?? 0) / 1e6)
         );
       } catch {

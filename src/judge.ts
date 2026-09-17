@@ -59,6 +59,11 @@ export type JudgePolicy = {
    * the rows are arrays and this resolves, each row is zipped into an object so `row_fields`
    * can address it. `<rows path>_columns` is tried by default. */
   columns?: string;
+  /** Optional: a dot path into the result that, when it resolves to a truthy value, declares that
+   * every row element is a MATCH LIST (a bulk endpoint: one list per requested id): one match is
+   * the row, zero or several matches is nobody to judge. Declared by the producer, never inferred
+   * from shape (a one-column tuple holding an array is indistinguishable from a match list). */
+  bulk?: string;
   /** Row keys (dot paths) copied into the judge state. Explicit: nothing else leaves the box. */
   row_fields: string[];
   ask: JudgeAsk;
@@ -121,6 +126,7 @@ const POLICY_KEYS: ReadonlySet<string> = new Set([
   "tool",
   "rows",
   "columns",
+  "bulk",
   "row_fields",
   "ask",
   "questions",
@@ -253,15 +259,11 @@ const isIdent = (s: string) =>
 const isEmptyObj = (v: unknown) => isObj(v) && Object.keys(v).length === 0;
 /** A bulk endpoint answers one MATCH LIST per requested id (Fiber `kitchen-sink/bulk/profile`:
  * `data[i] = [matches for input i]`, objects at the slim tiers, tuples at the columnar ones), and
- * the gateway carries that wrapper through every tier. One match is the row; zero or several
- * matches is nobody to judge, kept as an empty row so indices hold and it abstains unsent. A
- * tuple (scalars) is never a match list. */
-const unwrapMatches = (r: unknown): unknown => {
-  if (!Array.isArray(r)) return r;
-  if (r.length === 0) return {};
-  if (r.every(isObj) || r.every(Array.isArray)) return r.length === 1 ? r[0] : {};
-  return r;
-};
+ * the gateway carries that wrapper through every tier. Applied only when the result declares it
+ * (`policy.bulk`): one match is the row; zero or several matches is nobody to judge, kept as an
+ * empty row so indices hold and it abstains unsent. */
+const unwrapMatches = (r: unknown): unknown =>
+  Array.isArray(r) ? (r.length === 1 ? r[0] : {}) : r;
 
 function parsePolicy(name: string, v: unknown): JudgePolicy {
   const at = (msg: string) => new Error(`judge.json: policies.${name}: ${msg}`);
@@ -279,6 +281,7 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
   if (!Array.isArray(rowsPaths) || !rowsPaths.length || !rowsPaths.every(isPath))
     throw at("rows must be a dot path like output.data, or a list of them");
   if (v.columns !== undefined && !isPath(v.columns)) throw at("columns must be a dot path");
+  if (v.bulk !== undefined && !isPath(v.bulk)) throw at("bulk must be a dot path");
   if (!Array.isArray(v.row_fields) || !v.row_fields.length || !v.row_fields.every(isPath))
     throw at("row_fields must be a non-empty array of dot paths");
   {
@@ -338,6 +341,7 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     tool: v.tool,
     rows: rowsPaths as string[],
     ...(typeof v.columns === "string" ? { columns: v.columns } : {}),
+    ...(typeof v.bulk === "string" ? { bulk: v.bulk } : {}),
     row_fields: v.row_fields as string[],
     ask,
     questions,
@@ -583,12 +587,13 @@ export function getPath(o: unknown, path: string): unknown {
  * else is not rows. */
 export function resolveRows(
   parsed: unknown,
-  policy: Pick<JudgePolicy, "rows" | "columns">,
+  policy: Pick<JudgePolicy, "rows" | "columns" | "bulk">,
 ): Record<string, unknown>[] | undefined {
+  const bulk = policy.bulk !== undefined && !!getPath(parsed, policy.bulk);
   for (const path of policy.rows) {
     const found = getPath(parsed, path);
     if (!Array.isArray(found) || !found.length) continue;
-    const arr = found.map(unwrapMatches);
+    const arr = bulk ? found.map(unwrapMatches) : found;
     if (arr.every(isObj)) return arr as Record<string, unknown>[];
     if (!arr.every((r) => Array.isArray(r) || isEmptyObj(r))) return undefined;
     const cols = getPath(parsed, policy.columns ?? `${path}_columns`);
@@ -760,6 +765,20 @@ export function outboundChars(
     chars += JSON.stringify(req.state).length + JSON.stringify(req.questions).length;
   }
   return chars;
+}
+
+/** Indices of the rows the judge would actually see: a row on which no `row_field` resolves would
+ * reach it as `{}` and come back with a score about nothing, so it abstains unsent. */
+export function liveRows(
+  policy: Pick<JudgePolicy, "row_fields">,
+  rows: readonly unknown[],
+): number[] {
+  const live: number[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i] as Record<string, unknown>;
+    if (policy.row_fields.some((f) => getPath(r, f) !== undefined)) live.push(i);
+  }
+  return live;
 }
 
 /** The question id the engine generates per row: `<question>__<row index in batch>`. */
@@ -985,12 +1004,8 @@ export class JudgeLane {
     }
     const judged = rows.slice(0, policy.max_rows);
     // Unknown is never a score: a row none of whose fields resolve abstains here, unsent.
-    const live: number[] = [];
-    for (let i = 0; i < judged.length; i++) {
-      const r = judged[i] as Record<string, unknown>;
-      if (policy.row_fields.some((f) => getPath(r, f) !== undefined)) live.push(i);
-      else d.rows_empty++;
-    }
+    const live = liveRows(policy, judged);
+    d.rows_empty = judged.length - live.length;
     d.rows_abstained += d.rows_empty;
     if (d.rows_empty && !live.length) d.skipped = d.skipped ?? "empty";
     const key = policy.threshold

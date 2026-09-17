@@ -170,20 +170,30 @@ describe("state assembly", () => {
     expect(() => parseJudgeFile(withRows({ columns: "a.constructor" }))).toThrow("columns must be");
   });
 
-  test("resolveRows: a bulk match list per row is unwrapped at both tiers; zero or several matches become an empty row", () => {
-    const p = { rows: ["data"], columns: undefined };
+  test("resolveRows: a match list per row is unwrapped only when the result declares bulk; shape alone never unwraps", () => {
+    const p = { rows: ["data"], columns: undefined, bulk: "_bulk" };
     // slim bulk: one object per match list; an empty list and a two-match list abstain in place
-    expect(resolveRows({ data: [[{ a: 1 }], [], [{ a: 2 }, { a: 3 }], [{ a: 4 }]] }, p)).toEqual([
-      { a: 1 },
-      {},
-      {},
-      { a: 4 },
-    ]);
-    // compact bulk: one tuple per match list, zipped by the header; a tuple is never a match list
     expect(
-      resolveRows({ data: [[["x", "T"]], [], ["y", "U"]], data_columns: ["id", "title"] }, p),
-    ).toEqual([{ id: "x", title: "T" }, {}, { id: "y", title: "U" }]);
-    // a page of plain tuples is untouched
+      resolveRows({ _bulk: true, data: [[{ a: 1 }], [], [{ a: 2 }, { a: 3 }], [{ a: 4 }]] }, p),
+    ).toEqual([{ a: 1 }, {}, {}, { a: 4 }]);
+    // compact bulk: one tuple per match list, zipped by the header
+    expect(
+      resolveRows(
+        { _bulk: "yes", data: [[["x", "T"]], [], ["y", "U"]], data_columns: ["id", "title"] },
+        p,
+      ),
+    ).toEqual([{ id: "x", title: "T" }, {}, {}]);
+    // undeclared: a one-column tuple whose value is an array is evidence, not a wrapper (codex)
+    const plain = { rows: ["data"], columns: undefined };
+    expect(resolveRows({ data: [[["PM", "Eng"]]], data_columns: ["roles"] }, plain)).toEqual([
+      { roles: ["PM", "Eng"] },
+    ]);
+    expect(resolveRows({ data: [[{ headline: "PM" }]], data_columns: ["profile"] }, plain)).toEqual(
+      [{ profile: { headline: "PM" } }],
+    );
+    // undeclared object rows wrapped in lists are not rows at all
+    expect(resolveRows({ data: [[{ a: 1 }]] }, plain)).toBeUndefined();
+    // declared but the flag is absent on this result: nothing is unwrapped
     expect(resolveRows({ data: [[1, 2]], data_columns: ["a", "b"] }, p)).toEqual([{ a: 1, b: 2 }]);
   });
 
@@ -276,6 +286,7 @@ describe("state assembly", () => {
     expect(() =>
       parseJudgeFile(withRows({ ask: { from: "run.input", after: "Q:", thread: 2 } })),
     ).toThrow("ask.thread needs ask.until");
+    expect(() => parseJudgeFile(withRows({ bulk: 7 }))).toThrow("bulk must be a dot path");
     expect(
       resolveThreadAsk({ from: "run.input", after: "QUESTION:", thread: 1 }, "QUESTION: now", [
         "QUESTION: earlier Routing: private card",

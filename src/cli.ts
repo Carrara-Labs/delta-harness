@@ -399,6 +399,7 @@ Requester (when provided): {{request.city}}, {{request.country}} · IP {{request
 export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Promise<number> {
   const {
     getPath,
+    liveRows,
     outboundChars,
     parseJudgeFile,
     policyFor,
@@ -487,11 +488,14 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
       return 0;
     }
     const capped = Math.max(0, rows.length - policy.max_rows);
-    const judged = rows.slice(0, policy.max_rows);
+    const inCap = rows.slice(0, policy.max_rows);
+    // The same rule as execution: a row with no resolvable field abstains unsent.
+    const judged = liveRows(policy, inCap).map((i) => inCap[i] as Record<string, unknown>);
     const chars = outboundChars(policy, ask, judged);
     out.rows = {
       resolved: rows.length,
       would_judge: judged.length,
+      empty: inCap.length - judged.length,
       capped,
       batch: policy.batch ?? JUDGE_DEFAULTS.batch,
     };
@@ -504,9 +508,7 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
     out.threshold = policy.threshold ?? "none (shadow counts nothing)";
     // A policy written for several tiers names fields that a given tier lacks: informational.
     // No field matching at all is the failure mode (the judge would decide on nothing).
-    const absent = policy.row_fields.filter((f) =>
-      judged.every((r) => getPath(r, f) === undefined),
-    );
+    const absent = policy.row_fields.filter((f) => inCap.every((r) => getPath(r, f) === undefined));
     if (absent.length === policy.row_fields.length)
       out.warning = "no row_field matches any row on this result: every row would abstain as empty";
     else if (absent.length) out.fields_absent = absent;
