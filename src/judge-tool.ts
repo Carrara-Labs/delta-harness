@@ -273,11 +273,14 @@ export async function runJudgeTool(
   // judge_fields default to the operator's whole allowlist for the source tool, so a call
   // that names none reads everything it may read (each row still bounded at projection).
   const { save: _s, ...judgeRaw } = effective;
+  // One journal (and spill) read per call: the lookup made here is reused for the source.
+  let pre: { tool: string; result: string } | null | undefined;
   if (judgeRaw.judge_fields === undefined && isObj(judgeRaw.source)) {
     const src = judgeRaw.source;
+    if (typeof src.call_id === "string") pre = env.callResult(src.call_id);
     const tool =
       typeof src.call_id === "string"
-        ? env.callResult(src.call_id)?.tool
+        ? pre?.tool
         : typeof judgeRaw.tool === "string"
           ? judgeRaw.tool
           : undefined;
@@ -304,7 +307,7 @@ export async function runJudgeTool(
   let ref: { call_id: string; tool: string } | { inline: true };
   let sourceTool: string | undefined;
   if (args.source.call_id) {
-    const found = env.callResult(args.source.call_id);
+    const found = pre !== undefined ? pre : env.callResult(args.source.call_id);
     if (!found)
       return `[tool error] judge: no completed tool call "${args.source.call_id}" in this run`;
     sourceTool = found.tool;

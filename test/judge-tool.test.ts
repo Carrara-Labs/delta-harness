@@ -319,8 +319,19 @@ describe("judge.json tool rails", () => {
         tool: { ...FILE.tool, recipes: { promoted: { fits: h }, default: "fits" } },
       }),
     ).tool!;
-    const { env: e, events } = env(lane(), { recipes: store, rails: withDefault });
+    let reads = 0;
+    const { env: e, events } = env(lane(), {
+      recipes: store,
+      rails: withDefault,
+      callResult: (id: string) => {
+        reads++;
+        return id === "call_7"
+          ? { tool: "search", result: JSON.stringify({ output: { data: ROWS } }) }
+          : null;
+      },
+    });
     const out = JSON.parse(await runJudgeTool({ source: { call_id: "call_7" }, ask: BASE.ask }, e));
+    expect(reads).toBe(1); // the field default and the source share one journal read
     expect(out.recipe).toEqual({
       name: "fits",
       hash: h,
