@@ -214,7 +214,26 @@ describe("require: the rule", () => {
       other,
     );
     expect(adapted.recipe?.adapted).toBe(true);
-    expect(Object.keys(adapted.questions)).toEqual(["senior"]); // replaced wholesale, not merged
+    expect(Object.keys(adapted.questions)).toEqual(["fits", "senior"]); // ADDED to the recipe's, not replacing
+    const swapped = parsePerCallJudgment(
+      {
+        recipe: "fits",
+        questions: { senior: { instructions: "Is `row.headline` senior?" } },
+        replace: true,
+      },
+      rails,
+      "fetch",
+      other,
+    );
+    expect(Object.keys(swapped.questions)).toEqual(["senior"]);
+    expect(() =>
+      parsePerCallJudgment(
+        { recipe: "fits", questions: { fits: { instructions: "x" } } },
+        rails,
+        "fetch",
+        other,
+      ),
+    ).toThrow("already in the recipe");
     expect(adapted.effective_hash).not.toBe(HASH);
     expect(() => parsePerCallJudgment({ recipe: "mine" }, rails, "fetch", other)).toThrow(
       "another run's draft",
@@ -254,12 +273,21 @@ describe("require: the rule", () => {
       false,
     );
     const rails2 = { ...rails, recipes: { ...rails.recipes, drafts: "all" as const } };
-    const replaced = parsePerCallJudgment(
+    const added = parsePerCallJudgment(
       { recipe: "two", questions: { c: { instructions: "C `row`?" } } },
       rails2,
       "fetch",
       author,
     );
+    expect(Object.keys(added.questions)).toEqual(["a", "b", "c"]);
+    expect(added.combine).toBeUndefined(); // all over the union
+    const replaced = parsePerCallJudgment(
+      { recipe: "two", questions: { c: { instructions: "C `row`?" } }, replace: true },
+      rails2,
+      "fetch",
+      author,
+    );
+    expect(Object.keys(replaced.questions)).toEqual(["c"]);
     expect(replaced.combine).toBeUndefined();
     const anyOf = parsePerCallJudgment(
       { recipe: "two", combine: { any: ["a", "b"] } },
@@ -441,9 +469,14 @@ describe("require: the run loop", () => {
       },
       () => 0.9,
     );
-    expect(Object.keys(calls[0]?.questions ?? {})).toEqual(["senior__0", "senior__1"]);
+    expect(Object.keys(calls[0]?.questions ?? {}).sort()).toEqual([
+      "fits__0",
+      "fits__1",
+      "senior__0",
+      "senior__1",
+    ]);
     expect(JSON.parse(read)._judge.matched).toEqual([0, 1]);
-    expect(JSON.parse(read)._judge.threshold).toEqual({ senior: 0.5 });
+    expect(JSON.parse(read)._judge.threshold).toEqual({ fits: 0.5, senior: 0.5 });
     expect(decisions[0]).toMatchObject({ origin: "require", recipe_adapted: true });
     expect(decisions[0].effective_hash).not.toBe(HASH);
     const small = await run({ operation: "people-search", pageSize: 3 });

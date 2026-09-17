@@ -187,6 +187,7 @@ export type PerCallJudgment = {
 const JUDGE_ARG_KEYS = [
   "recipe",
   "questions",
+  "replace",
   "threshold",
   "judge_fields",
   "combine",
@@ -222,9 +223,28 @@ export function parsePerCallJudgment(
   } else if (raw.questions === undefined) {
     throw new Error("the judge needs a recipe name, or questions");
   }
-  const { recipe: _r, ...overrides } = raw;
-  // A replaced question set drops the recipe's combine (its ids name the old questions).
-  if (overrides.questions !== undefined && overrides.combine === undefined) delete base.combine;
+  const { recipe: _r, replace, ...overrides } = raw;
+  if (replace !== undefined && typeof replace !== "boolean")
+    throw new Error("judge.replace must be true or false");
+  // Under a recipe, the caller's questions are ADDED to the recipe's (a rule per ask on top of
+  // the tested generic question; ids must not collide) unless `replace: true`, which swaps the
+  // set and drops the recipe's combine (its ids name the old questions). Live: an agent that
+  // adapts writes the ask's rule as ONE question and means "also this", not "only this".
+  if (overrides.questions !== undefined && recipe) {
+    if (replace === true) {
+      if (overrides.combine === undefined) delete base.combine;
+    } else {
+      if (!isObj(overrides.questions)) throw new Error("judge.questions must be an object");
+      const baseQ = isObj(base.questions) ? base.questions : {};
+      const dup = Object.keys(overrides.questions).filter((k) => own(baseQ, k));
+      if (dup.length)
+        throw new Error(
+          `judge.questions: ${dup.join(", ")} already in the recipe; pick new ids, or replace: true to swap the set`,
+        );
+      overrides.questions = { ...baseQ, ...overrides.questions };
+      if (overrides.combine === undefined) delete base.combine; // all over the union
+    }
+  }
   const merged: Record<string, unknown> = { ...base, ...overrides };
   // As on the one-liner: fields absent means everything the operator allows for this tool.
   if (merged.judge_fields === undefined) {
