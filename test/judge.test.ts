@@ -1622,6 +1622,13 @@ describe("filter mode on unusual row paths", () => {
     const h = filterResult(hyphen, p, d, "/f");
     if (!("text" in h)) throw new Error(h.reason);
     expect(JSON.parse(h.text).output["row-data"]).toEqual([{ headline: "PM" }]);
+    const nested: JudgePolicy = { ...p, rows: ["output.pages[0][1]"] };
+    const deep = JSON.stringify({
+      output: { pages: [[[], [{ headline: "PM" }, { headline: "Eng" }]]] },
+    });
+    const n = filterResult(deep, nested, d, "/f");
+    if (!("text" in n)) throw new Error(n.reason);
+    expect(JSON.parse(n.text).output.pages).toEqual([[[], [{ headline: "PM" }]]]);
     const indexed = JSON.stringify({
       output: { pages: [[{ headline: "PM" }, { headline: "Eng" }], [{ headline: "x" }]] },
     });

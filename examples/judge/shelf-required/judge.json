@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "tool": {
+    "enabled": true,
+    "fields": {
+      "people_search": [
+        "title",
+        "company",
+        "location",
+        "current_job.start",
+        "skills"
+      ]
+    },
+    "budget": {
+      "max_questions": 6,
+      "max_rows_per_call": 200,
+      "max_cost_per_run_usd": 0.5,
+      "deadline_ms": 8000
+    },
+    "sources": {
+      "call_id": true,
+      "inline": true
+    },
+    "recipes": {
+      "drafts": "own",
+      "promoted": {
+        "fits": "44cbd3d880d31bdb8657767d61254bcd915443ae4c672aa101ff63bdd25b92e0"
+      },
+      "default": "fits"
+    }
+  },
+  "policies": {
+    "people": {
+      "on": "tool.result",
+      "tool": "people_search",
+      "rows": "output.data",
+      "row_fields": [
+        "title",
+        "company",
+        "location",
+        "current_job.start",
+        "skills"
+      ],
+      "ask": {
+        "from": "run.input",
+        "after": "ASK:",
+        "until": "\n---"
+      },
+      "questions": {
+        "fits": {
+          "instructions": "Does `row` fit the ask?"
+        }
+      },
+      "threshold": {
+        "fits": 0.5
+      },
+      "mode": "filter",
+      "require": {
+        "when": {
+          "arg": "operation",
+          "matches": [
+            "people-search",
+            "nlp-search"
+          ]
+        },
+        "unless": {
+          "arg": "body.pageSize",
+          "lte": 20
+        },
+        "arg": "judge",
+        "default": "fits",
+        "hint": "Tenure rules go in checks: {tenure_ok: {lte: [\"tenure_months\", N]}}; the recipe already derives tenure_months."
+      }
+    }
+  }
+}

@@ -1028,20 +1028,19 @@ export function filterResult(
   // The slot that holds the list: `<parent>.<name>` or `<parent>.<name>[i]`; that one slot is
   // replaced and nothing else in the result moves.
   const segs = at.path.split(".");
-  const lastSeg = /^([^[]+)(?:\[(\d+)\])?$/.exec(segs.pop() ?? "");
+  const lastSeg = /^([^[]+)((?:\[\d+\])*)$/.exec(segs.pop() ?? "");
   if (!lastSeg) return { reason: "shape" };
-  const [, name, index] = lastSeg;
+  const [, name, indices] = lastSeg;
   const parent = segs.length ? getPath(parsed, segs.join(".")) : parsed;
-  const slot: { o: Record<string, unknown> | unknown[]; k: string | number } | undefined =
-    isObj(parent) && Object.hasOwn(parent, name ?? "")
-      ? index === undefined
-        ? { o: parent, k: name ?? "" }
-        : Array.isArray(parent[name ?? ""])
-          ? { o: parent[name ?? ""] as unknown[], k: Number(index) }
-          : undefined
+  let slot: { o: Record<string | number, unknown>; k: string | number } | undefined =
+    isObj(parent) && Object.hasOwn(parent, name ?? "") ? { o: parent, k: name ?? "" } : undefined;
+  for (const i of (indices ?? "").match(/\d+/g) ?? []) {
+    const arr = slot ? slot.o[slot.k] : undefined;
+    slot = Array.isArray(arr)
+      ? { o: arr as unknown as Record<number, unknown>, k: Number(i) }
       : undefined;
-  if (!slot || (slot.o as Record<string | number, unknown>)[slot.k] !== at.source)
-    return { reason: "shape" };
+  }
+  if (!slot || slot.o[slot.k] !== at.source) return { reason: "shape" };
   const th = policy.threshold ?? {};
   const combine = policy.combine;
   const mode: "all" | "any" = combine?.any ? "any" : "all";
@@ -1087,7 +1086,7 @@ export function filterResult(
     full,
     note: `Rows the judge rejected were removed from the list at ${at.path}; indices refer to the rows now visible; unknown rows were kept; counts elsewhere in the result are unchanged; the untouched result is the file at full.`,
   };
-  (slot.o as Record<string | number, unknown>)[slot.k] = keep.map((i) => at.source[i]);
+  slot.o[slot.k] = keep.map((i) => at.source[i]);
   const text = JSON.stringify({ _judge: block, ...parsed });
   if (text.length > maxTotal) return { reason: "cap" };
   return { text, counts: { matched: matched.length, rejected: removed, unknown: unknown.length } };

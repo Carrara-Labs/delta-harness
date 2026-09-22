@@ -497,6 +497,11 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
       prior,
     );
     const checksOnly = !Object.keys(policy.questions).length;
+    if (checksOnly) {
+      out.provider = "none needed for this policy (checks only)";
+      delete out.egress;
+      delete out.key;
+    }
     out.ask = checksOnly
       ? "none needed (checks only: no judge call)"
       : (ask ?? "ABSTAIN (skipped: no_ask; the marker did not match, or the input was empty)");
@@ -508,11 +513,13 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
       print(out);
       return 0;
     }
-    if ((ask === undefined && !checksOnly) || !rows) {
-      out.rows = rows ? rows.length : `ABSTAIN (skipped: no rows at ${policy.rows.join(" | ")})`;
+    if (!rows) {
+      out.rows = `ABSTAIN (skipped: no rows at ${policy.rows.join(" | ")})`;
       print(out);
       return 0;
     }
+    // No ask and questions to ask: nothing is sent; checks below still decide what they can.
+    const noAsk = ask === undefined && !checksOnly;
     const capped = Math.max(0, rows.length - policy.max_rows);
     const inCap = rows.slice(0, policy.max_rows);
     // The same rule as execution: a row with no resolvable field abstains unsent.
@@ -525,7 +532,7 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
       capped,
       batch: policy.batch ?? JUDGE_DEFAULTS.batch,
     };
-    out.requests = checksOnly ? 0 : Math.ceil(judged.length / policy.batch);
+    out.requests = checksOnly || noAsk ? 0 : Math.ceil(judged.length / policy.batch);
     out.outbound = {
       chars,
       reserve_usd: Number(estimateOutbound(provider, policy, ask ?? "", judged).toFixed(6)),
@@ -538,7 +545,7 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
     if (absent.length === policy.row_fields.length)
       out.warning = "no row_field matches any row on this result: every row would abstain as empty";
     else if (absent.length) out.fields_absent = absent;
-    if (!checksOnly)
+    if (!checksOnly && !noAsk)
       out.first_request = buildRequest(policy, ask ?? "", judged.slice(0, policy.batch));
     if (policy.derive || policy.checks) {
       const { deriveRow, runChecks } = await import("./judge-checks");

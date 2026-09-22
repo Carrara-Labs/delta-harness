@@ -38,8 +38,9 @@ bun src/index.ts judge test examples/judge/tickets-triage/fixture.json
 }
 ```
 
-Then a provider (section 3) and the lane is on. `delta judge test <fixture.json>` shows exactly
-what would leave the box for one saved result, priced, with no request made.
+Then a provider (section 3) and the lane is on. `delta judge test <fixture.json>` shows what
+would leave the box for one saved result, priced, with no request made, plus the derived values
+and check states per row.
 
 ## 2. The four shapes
 
@@ -97,9 +98,15 @@ let the judge read a number; or decide the rule in code and never ask.
   is a pure function judge: no provider, no ask, no spend.
 - Missing is unknown, never a no: a field the row lacks, a date that does not parse, a string
   where a number was expected. `exists` fails only on a present empty value (null or "").
-- Dates: `YYYY-MM` or `YYYY-MM-DD` (an ISO time may follow). `YYYY` alone is not a date. A span
-  that ends before it starts is bad data, not a negative tenure: unknown.
+- Every field a derive or check reads must be in `row_fields` (or `judge_fields` on a call); a
+  derive reads source fields only, a check may read a derived name; a derived name may not be a
+  projected field's name and may not start with `_`.
+- Dates: `YYYY-MM` or `YYYY-MM-DD`, optionally followed by a valid ISO time, which is discarded.
+  `months_between` counts calendar-month boundaries (Jan 31 to Feb 1 is 1), not completed
+  months; `days_between` needs day precision on both ends. `YYYY` alone is not a date. A span
+  that ends before it starts, at the finest precision both ends carry, is bad data: unknown.
 - `now` is read once per judgment: the request and the verdict see the same clock.
+- A checks-only policy still writes `"questions": {}` and may omit `ask`.
 
 Not provided on purpose: regex (`matches`), `max`/`min`, arbitrary code. Rules that need them
 belong in the agent's own turn.
@@ -122,7 +129,12 @@ the provider gave no score, or when the score sits between `reject` and `thresho
 ```
 
 Below 0.3 is a no, 0.6 and above a yes, between them the row stays visible as unknown. Without
-`reject` the threshold is a binary cut. `combine` may name checks and thresholded questions only.
+`reject` the threshold is a binary cut. `combine` selects the gates: only the listed ids count
+(an unlisted check does not participate), and it may name checks and thresholded questions only:
+
+```json
+"combine": { "any": ["has_receipt", "small"] }
+```
 
 ## 6. The `_judge` block
 
@@ -142,7 +154,9 @@ Filter mode (indices are over the rows now visible; `source_indices` maps them b
 ```
 
 When a filter policy cannot remove rows (a bulk page, a view that would not fit under the result
-cap, an unwritable copy) it tags instead and the note says why. Unknown rows are always kept.
+cap, an unwritable copy) it tags instead and the note says why; a page too large even for the tag
+block stays untouched, with `tag_reason` in telemetry. Unknown rows are always kept. If the
+untouched copy is later gone, re-judging that call by id is refused by name: fetch again.
 
 ## 7. The agent's own judge: tool, recipes, shelf
 
@@ -160,11 +174,16 @@ With `tool.enabled: true` in `judge.json` (fields allowlist, budget, sources), t
 - `source.call_id` re-judges rows of an earlier fetch of this run (the untouched copy when that
   fetch was filtered); `source.rows` judges rows the agent holds inline.
 - `recipe: "<name>"` starts from a shelf recipe; the caller's questions, derive and checks are
-  ADDED (ids must not collide); `replace: true` swaps them. `save: {name, purpose}` writes a draft
+  ADDED (ids must not collide); `replace: true` swaps only the blocks the call supplies and drops
+  the recipe's combine. `save: {name, purpose}` writes a draft
   to `skills/judge/<name>.json` after a decided run; `list: true` shows the shelf.
 - The operator promotes a recipe by pinning its hash: `delta judge promote <name>` prints the
   line for `tool.recipes.promoted`. A promoted file that drifts fails closed. A recipe hashes
   everything it runs with: fields, questions, derive, checks, combine, threshold, reject.
+
+`examples/judge/shelf-required/` is a complete setup: the `tool` section (an allowlist is
+required, `enabled: true` alone is refused), a promoted recipe under `skills/judge/fits.json`,
+its hash pinned in `tool.recipes.promoted`, and a `require` rule on the fetch.
 
 Measured on Aperture's bench lanes: offered as an option the agent never called the tool (0 calls
 across four variants); named as a fetch parameter it supplied a judgment 10 of 10 times.
@@ -204,6 +223,7 @@ result comes back tagged or filtered per the policy's mode.
 | `articles-brief` | A chat model as the judge, freshness as a check, relevance as a question | chat |
 | `expenses-audit` | Checks only: no provider, no ask; `combine.all` over two rules; rejected = violations | none |
 | `companies-list` | `kind` gating, membership and range checks, a question on a description | typesafe |
+| `shelf-required` | The tool section, a promoted recipe with a derive, its pin, and a `require` rule on a filter policy | typesafe |
 
 Each directory holds the operator's `judge.json` and a `fixture.json` with a synthetic result.
 `test/judge-examples.test.ts` dry-runs all of them.
@@ -215,4 +235,6 @@ Each directory holds the operator's `judge.json` and a `fixture.json` with a syn
 `rows_would_filter` (below every threshold, the shadow counter), `tagged`, `tag_matched`,
 `tag_rejected`, `tag_unknown`, `filtered`, `removed`, `filter_reason`, `skipped`, `charged_usd`,
 and for the tool and required paths `origin`, `recipe`, `recipe_status`, `recipe_adapted`,
-`effective_hash`. Scores and questions leave the box only with payload consent.
+`effective_hash`. In telemetry exports, scores, questions and recipe names ride only with
+payload consent; the judge request itself always carries the projected rows and the questions
+to the provider the operator authorized.

@@ -4,6 +4,7 @@ import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseJudgeFile } from "../src/judge";
+import { fsRecipeStore } from "../src/judge-recipes";
 
 const ROOT = join(import.meta.dir, "..", "examples", "judge");
 
@@ -34,6 +35,14 @@ describe("examples/judge", () => {
       if (!Object.keys(policy?.questions ?? {}).length) {
         expect(o.requests).toBe(0);
         expect(o.outbound.reserve_usd).toBe(0);
+      }
+      // a shelf shipped with the example loads as promoted under its pin, for anyone
+      if (file.tool?.recipes.default) {
+        const store = fsRecipeStore(join(ROOT, name), file.tool.recipes, "someone-else", {
+          model: "m",
+          engine: "e",
+        });
+        expect(store.load(file.tool.recipes.default).status).toBe("promoted");
       }
     });
   }

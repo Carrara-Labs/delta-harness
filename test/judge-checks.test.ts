@@ -519,6 +519,10 @@ describe("codex round 49", () => {
   test("malformed timestamps and offsets are not dates", () => {
     const d = parseDerive({ t: { months_between: ["start", "now"] } });
     expect(deriveRow({ start: "2026-01-05T99:99:99+99:99" }, d, NOW)).toEqual({});
+    expect(deriveRow({ start: "2026-01-05T12:34:60Z" }, d, NOW)).toEqual({});
+    const span = parseDerive({ m: { months_between: ["a", "b"] } });
+    expect(deriveRow({ a: "2026-09-30", b: "2026-09-01" }, span, NOW)).toEqual({}); // reversed inside a month
+    expect(deriveRow({ a: "2026-09-01", b: "2026-09-30" }, span, NOW)).toEqual({ m: 0 });
     expect(deriveRow({ start: "2026-01-05T23:59:59+14:00" }, d, NOW)).toEqual({ t: 8 });
   });
   test("a missing ask still lets the checks decide; the required schema advertises derive and checks", async () => {

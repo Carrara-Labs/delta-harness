@@ -141,7 +141,7 @@ function parseDate(v: unknown): { y: number; m: number; d?: number } | undefined
   if (
     (hh !== undefined && hh > 23) ||
     (mm !== undefined && mm > 59) ||
-    (ss !== undefined && ss > 60)
+    (ss !== undefined && ss > 59)
   )
     return undefined;
   if ((oh !== undefined && oh > 14) || (om !== undefined && om > 59)) return undefined;
@@ -170,10 +170,15 @@ export function deriveRow(
       const da = parseDate(endpoint(a));
       const db = parseDate(endpoint(b));
       if (!da || !db) continue;
+      // Order is checked at the finest precision both carry: a span that ends before it starts
+      // is bad data, not a negative or zero tenure.
+      const ord =
+        da.d !== undefined && db.d !== undefined
+          ? Date.UTC(db.y, db.m - 1, db.d) - Date.UTC(da.y, da.m - 1, da.d)
+          : (db.y - da.y) * 12 + (db.m - da.m);
+      if (ord < 0) continue;
       if ("months_between" in op) v = (db.y - da.y) * 12 + (db.m - da.m);
-      else if (da.d !== undefined && db.d !== undefined)
-        v = Math.floor((Date.UTC(db.y, db.m - 1, db.d) - Date.UTC(da.y, da.m - 1, da.d)) / 864e5);
-      if (v !== undefined && v < 0) v = undefined;
+      else if (da.d !== undefined && db.d !== undefined) v = Math.floor(ord / 864e5);
     } else if ("len" in op) {
       const x = getPath(row, op.len);
       if (typeof x === "string" && x.length <= STRING_MAX)

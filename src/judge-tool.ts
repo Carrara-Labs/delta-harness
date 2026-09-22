@@ -550,13 +550,19 @@ export async function runJudgeTool(
   // Reserve before dispatch, sized from the exact requests that would go out: all of it, or none.
   const nq = Object.keys(args.questions).length;
   const estimate = env.lane.estimate(policy, args.ask, rows);
-  const granted = env.rail.reserve(estimate);
-  if (granted < estimate)
+  let granted = env.rail.reserve(estimate);
+  if (granted < estimate && !args.checks)
     return `[tool error] judge: this run's judge budget ($${env.rails.budget.max_cost_per_run_usd}) cannot cover this call (about $${estimate.toFixed(4)}); judge fewer rows or fewer questions`;
+  // No budget for the questions but checks on the call: the checks still decide, for free.
+  const denied = granted < estimate;
+  if (denied) {
+    env.rail.settle(granted, 0);
+    granted = 0;
+  }
   let d: Decision;
   try {
     d = await env.lane.judge(
-      policy,
+      denied ? { ...policy, questions: {} } : policy,
       {
         result: "",
         rows,
