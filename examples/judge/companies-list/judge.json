@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "policies": {
+    "companies": {
+      "on": "tool.result",
+      "tool": "company_search",
+      "rows": "output.data",
+      "kind": {
+        "path": "output.kind",
+        "is": "company"
+      },
+      "row_fields": [
+        "name",
+        "industry",
+        "headcount",
+        "founded",
+        "description"
+      ],
+      "ask": {
+        "literal": "Series A to C software companies in Europe with 50 to 500 employees that sell to hospitals."
+      },
+      "derive": {
+        "age_months": {
+          "months_between": [
+            "founded",
+            "now"
+          ]
+        }
+      },
+      "checks": {
+        "size_ok": {
+          "gte": [
+            "headcount",
+            50
+          ]
+        },
+        "size_cap": {
+          "lte": [
+            "headcount",
+            500
+          ]
+        },
+        "software": {
+          "in": [
+            "industry",
+            [
+              "software",
+              "saas",
+              "healthtech"
+            ]
+          ]
+        }
+      },
+      "questions": {
+        "sells_to_hospitals": {
+          "instructions": "Does `row.description` show the company sells to hospitals or health systems?"
+        }
+      },
+      "threshold": {
+        "sells_to_hospitals": 0.6
+      },
+      "mode": "tag",
+      "batch": 10,
+      "max_rows": 300
+    }
+  }
+}

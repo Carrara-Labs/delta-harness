@@ -635,7 +635,8 @@ export async function executeRun(
                         .get(run.id, callId) as { tool: string; result: string | null } | null;
                       if (!row || row.result == null) return null;
                       // A filtering judge kept the untouched result in its own file: that is the
-                      // source, rows it removed included.
+                      // source, rows it removed included. A filtered view whose file is gone is
+                      // named as such, never re-judged as if it were whole.
                       for (const root of [scratchRoot, resolve(deps.workspace)]) {
                         try {
                           const full = readFileSync(
@@ -647,6 +648,10 @@ export async function executeRun(
                           /* not filtered under this root */
                         }
                       }
+                      if (row.result.startsWith('{"_judge":{"mode":"filter"'))
+                        return {
+                          error: `the untouched result of "${callId}" (rows the judge removed included) is no longer on disk; fetch again`,
+                        };
                       if (row.result.includes("full output saved to ")) {
                         for (const root of [scratchRoot, resolve(deps.workspace)]) {
                           try {
@@ -1907,6 +1912,20 @@ async function execCall(
       }
     })();
     const granted = ctx.judgeRail ? ctx.judgeRail.reserve(shadowEstimate) : shadowEstimate;
+    if (ctx.judgeRail && granted < shadowEstimate && judgePolicy.checks) {
+      // No budget for the questions: the checks still decide what they can, for free.
+      ctx.judgeRail.settle(granted, 0);
+      try {
+        const d = await deps.judge.judge(
+          { ...judgePolicy, questions: {} },
+          { result: preCapForJudge, runInput: runInputOf(run), priorInputs, callId: call.id },
+          (attrs) => events.emit("judge.call", spine, attrs),
+        );
+        return { ...d, skipped: "budget" };
+      } catch {
+        return undefined;
+      }
+    }
     if (ctx.judgeRail && granted < shadowEstimate) {
       events.emit("judge.decision", spine, {
         policy: judgePolicy.name,
@@ -2116,8 +2135,8 @@ async function execCall(
         // cap there), whole or not at all.
         const cap = deps.toolResultCap ?? 20_000;
         const jp = judgePolicy;
-        const tagged = () =>
-          tagResult(result, jp, decision, Math.min(TAG_BLOCK_MAX, Math.floor(cap * 0.6)), cap);
+        const tagged = (why?: string) =>
+          tagResult(result, jp, decision, Math.min(TAG_BLOCK_MAX, Math.floor(cap * 0.6)), cap, why);
         let filter: { removed: number } | { reason: string } | undefined;
         let tag: TagOutcome;
         if (judgePolicy.mode === "filter") {
@@ -2140,7 +2159,15 @@ async function execCall(
             filter = { removed: f.counts.rejected };
           } else {
             filter = { reason: f.reason };
-            tag = tagged();
+            tag = tagged(
+              f.reason === "spill"
+                ? "the untouched copy could not be written"
+                : f.reason === "bulk"
+                  ? "a bulk page is one wrapper per requested id, positions must hold"
+                  : f.reason === "cap"
+                    ? "the filtered view would not fit under the result cap"
+                    : "the row list could not be edited in place",
+            );
           }
         } else tag = tagged();
         if ("text" in tag) result = tag.text;

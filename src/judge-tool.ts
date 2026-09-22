@@ -70,7 +70,7 @@ export type JudgeToolEnv = {
   rails: JudgeToolRails;
   /** The COMPLETE result of a tool call of THIS run (the engine resolves a spilled result from
    * its own metadata), or null. */
-  callResult: (callId: string) => { tool: string; result: string } | null;
+  callResult: (callId: string) => { tool: string; result: string } | { error: string } | null;
   rail: JudgeRail;
   /** The recipe shelf of this workspace; absent = no shelf (recipe/save/list refuse). */
   recipes?: RecipeStore;
@@ -451,13 +451,15 @@ export async function runJudgeTool(
   // that names none reads everything it may read (each row still bounded at projection).
   const { save: _s, ...judgeRaw } = effective;
   // One journal (and spill) read per call: the lookup made here is reused for the source.
-  let pre: { tool: string; result: string } | null | undefined;
+  let pre: ReturnType<JudgeToolEnv["callResult"]> | undefined;
   if (judgeRaw.judge_fields === undefined && isObj(judgeRaw.source)) {
     const src = judgeRaw.source;
     if (typeof src.call_id === "string") pre = env.callResult(src.call_id);
     const tool =
       typeof src.call_id === "string"
-        ? pre?.tool
+        ? pre && !("error" in pre)
+          ? pre.tool
+          : undefined
         : typeof judgeRaw.tool === "string"
           ? judgeRaw.tool
           : undefined;
@@ -492,6 +494,7 @@ export async function runJudgeTool(
     const found = pre !== undefined ? pre : env.callResult(args.source.call_id);
     if (!found)
       return `[tool error] judge: no completed tool call "${args.source.call_id}" in this run`;
+    if ("error" in found) return `[tool error] judge: ${found.error}`;
     sourceTool = found.tool;
     let parsed: unknown;
     try {

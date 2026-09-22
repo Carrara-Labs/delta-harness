@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "provider": {
+    "kind": "chat",
+    "model": "anthropic/claude-haiku-4.5"
+  },
+  "policies": {
+    "articles": {
+      "on": "tool.result",
+      "tool": "news_search",
+      "rows": "results",
+      "row_fields": [
+        "title",
+        "summary",
+        "source",
+        "published"
+      ],
+      "ask": {
+        "from": "run.input",
+        "after": "BRIEF:",
+        "until": "\n---"
+      },
+      "derive": {
+        "age_days": {
+          "days_between": [
+            "published",
+            "now"
+          ]
+        }
+      },
+      "checks": {
+        "fresh": {
+          "lte": [
+            "age_days",
+            45
+          ]
+        }
+      },
+      "questions": {
+        "relevant": {
+          "instructions": "Would `row` inform the brief? Judge from `row.title` and `row.summary`; a passing mention is not relevance."
+        }
+      },
+      "threshold": {
+        "relevant": 0.7
+      },
+      "reject": {
+        "relevant": 0.3
+      },
+      "mode": "tag",
+      "batch": 10,
+      "max_rows": 100
+    }
+  }
+}

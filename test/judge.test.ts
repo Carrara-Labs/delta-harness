@@ -1580,3 +1580,53 @@ describe("filter mode", () => {
     });
   });
 });
+
+describe("filter mode on unusual row paths", () => {
+  test("a hyphenated key and an indexed slot are edited in place", () => {
+    const p: JudgePolicy = {
+      ...policy1(),
+      rows: ["output.row-data", "output.pages[0]"],
+      mode: "filter",
+      threshold: { fits: 0.5 },
+    };
+    const d: Decision = {
+      policy: "p",
+      mode: "filter",
+      tool: "search",
+      call_id: "c",
+      rows_in: 2,
+      rows_judged: 2,
+      rows_abstained: 0,
+      rows_empty: 0,
+      rows_capped: 0,
+      rows_would_filter: 0,
+      scores: [
+        [0, 0.9],
+        [1, 0.1],
+      ],
+      row_scores: [
+        [0, { fits: 0.9 }],
+        [1, { fits: 0.1 }],
+      ],
+      calls: 1,
+      cost_usd: 0,
+      charged_usd: 0,
+      input_tokens: 0,
+      latency_ms: 0,
+      model: "m",
+      now: 0,
+    };
+    const hyphen = JSON.stringify({
+      output: { "row-data": [{ headline: "PM" }, { headline: "Eng" }] },
+    });
+    const h = filterResult(hyphen, p, d, "/f");
+    if (!("text" in h)) throw new Error(h.reason);
+    expect(JSON.parse(h.text).output["row-data"]).toEqual([{ headline: "PM" }]);
+    const indexed = JSON.stringify({
+      output: { pages: [[{ headline: "PM" }, { headline: "Eng" }], [{ headline: "x" }]] },
+    });
+    const i = filterResult(indexed, p, d, "/f");
+    if (!("text" in i)) throw new Error(i.reason);
+    expect(JSON.parse(i.text).output.pages).toEqual([[{ headline: "PM" }], [{ headline: "x" }]]);
+  });
+});

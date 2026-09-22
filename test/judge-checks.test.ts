@@ -482,3 +482,84 @@ describe("checks decide without the provider", () => {
     expect("text" in t && JSON.parse(t.text)._judge.matched).toEqual([0]); // September's clock would reject
   });
 });
+
+describe("codex round 49", () => {
+  const th = () => 0.5;
+  test("a failed derive never reads a same-named row field, through the classifier", () => {
+    const p = policy({ questions: {}, threshold: undefined });
+    const bad = { headline: "x", current_job: { start: "bad" }, tenure_months: 3, location: "SF" };
+    expect(classifyRow(bad, {}, p, ["tenure_ok"], "all", th, th, NOW).verdict).toBe("unknown");
+    const good = { ...bad, current_job: { start: "2026-06" } };
+    expect(classifyRow(good, {}, p, ["tenure_ok"], "all", th, th, NOW).verdict).toBe("match");
+  });
+  test("a file combine may name only thresholded questions and checks", () => {
+    const f = (combine: unknown) =>
+      parseJudgeFile(
+        JSON.stringify({
+          version: 1,
+          policies: {
+            p: {
+              on: "tool.result",
+              tool: "s",
+              rows: "r",
+              row_fields: ["a"],
+              ask: { literal: "x" },
+              questions: { q1: { instructions: "?" }, q2: { instructions: "?" } },
+              checks: { c: { exists: "a" } },
+              threshold: { q1: 0.5 },
+              combine,
+              mode: "tag",
+            },
+          },
+        }),
+      );
+    expect(() => f({ any: ["q2", "c"] })).toThrow("needs a threshold");
+    expect(f({ any: ["q1", "c"] }).policies[0]?.combine).toEqual({ any: ["q1", "c"] });
+  });
+  test("malformed timestamps and offsets are not dates", () => {
+    const d = parseDerive({ t: { months_between: ["start", "now"] } });
+    expect(deriveRow({ start: "2026-01-05T99:99:99+99:99" }, d, NOW)).toEqual({});
+    expect(deriveRow({ start: "2026-01-05T23:59:59+14:00" }, d, NOW)).toEqual({ t: 8 });
+  });
+  test("a missing ask still lets the checks decide; the required schema advertises derive and checks", async () => {
+    const lane = new JudgeLane({
+      policies: [],
+      provider: fakeProvider(async () => {
+        throw new Error("never called");
+      }),
+      now: () => NOW,
+    });
+    const p = policy({ ask: { from: "run.input", after: "ASK:" } });
+    const result = JSON.stringify({
+      output: { data: [{ headline: "a", current_job: { start: "2023-01" } }] },
+    });
+    const d = await lane.judge(p, { result, runInput: "no marker here", callId: "c" }, () => {});
+    expect(d.skipped).toBe("no_ask");
+    expect(d.rows_judged).toBe(1);
+    const t = tagResult(result, p, d);
+    expect("text" in t && JSON.parse(t.text)._judge.rejected).toEqual([0]);
+    const { withRequiredJudge } = await import("../src/judge");
+    const def = withRequiredJudge(
+      {
+        name: "search",
+        description: "d",
+        parameters: { type: "object", properties: { operation: { type: "string" } } },
+        idempotent: true,
+        execute: async () => "",
+      },
+      {
+        ...policy({ mode: "filter" }),
+        require: { when: { arg: "operation", matches: ["people"] }, arg: "judge", default: "fits" },
+      },
+    );
+    const props = (
+      def.parameters as {
+        properties: Record<string, { properties: Record<string, unknown>; description: string }>;
+      }
+    ).properties;
+    expect(Object.keys(props.judge?.properties ?? {})).toEqual(
+      expect.arrayContaining(["derive", "checks", "reject", "replace", "combine"]),
+    );
+    expect(props.judge?.description).toContain("REMOVED");
+  });
+});

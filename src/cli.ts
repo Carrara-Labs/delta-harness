@@ -496,7 +496,10 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
       typeof fx.input === "string" ? fx.input : undefined,
       prior,
     );
-    out.ask = ask ?? "ABSTAIN (skipped: no_ask; the marker did not match, or the input was empty)";
+    const checksOnly = !Object.keys(policy.questions).length;
+    out.ask = checksOnly
+      ? "none needed (checks only: no judge call)"
+      : (ask ?? "ABSTAIN (skipped: no_ask; the marker did not match, or the input was empty)");
     const result = load(fx.result, "result");
     const rows = resolveRows(result, policy);
     if (rows?.length && !kindMatches(policy, result)) {
@@ -505,7 +508,7 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
       print(out);
       return 0;
     }
-    if (!ask || !rows) {
+    if ((ask === undefined && !checksOnly) || !rows) {
       out.rows = rows ? rows.length : `ABSTAIN (skipped: no rows at ${policy.rows.join(" | ")})`;
       print(out);
       return 0;
@@ -514,7 +517,7 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
     const inCap = rows.slice(0, policy.max_rows);
     // The same rule as execution: a row with no resolvable field abstains unsent.
     const judged = liveRows(policy, inCap).map((i) => inCap[i] as Record<string, unknown>);
-    const chars = outboundChars(policy, ask, judged);
+    const chars = outboundChars(policy, ask ?? "", judged);
     out.rows = {
       resolved: rows.length,
       would_judge: judged.length,
@@ -522,10 +525,10 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
       capped,
       batch: policy.batch ?? JUDGE_DEFAULTS.batch,
     };
-    out.requests = Math.ceil(judged.length / policy.batch);
+    out.requests = checksOnly ? 0 : Math.ceil(judged.length / policy.batch);
     out.outbound = {
       chars,
-      reserve_usd: Number(estimateOutbound(provider, policy, ask, judged).toFixed(6)),
+      reserve_usd: Number(estimateOutbound(provider, policy, ask ?? "", judged).toFixed(6)),
       ...(chatModel ? {} : { price_per_mtok: price }),
     };
     out.threshold = policy.threshold ?? "none (shadow counts nothing)";
@@ -535,14 +538,17 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
     if (absent.length === policy.row_fields.length)
       out.warning = "no row_field matches any row on this result: every row would abstain as empty";
     else if (absent.length) out.fields_absent = absent;
-    out.first_request = buildRequest(policy, ask, judged.slice(0, policy.batch));
+    if (!checksOnly)
+      out.first_request = buildRequest(policy, ask ?? "", judged.slice(0, policy.batch));
     if (policy.derive || policy.checks) {
       const { deriveRow, runChecks } = await import("./judge-checks");
       out.checks = judged.slice(0, policy.batch).map((r) => {
         const derived = deriveRow(r, policy.derive ?? {}, Date.now());
         return {
           ...(policy.derive ? { derived } : {}),
-          ...(policy.checks ? { checks: runChecks(r, derived, policy.checks) } : {}),
+          ...(policy.checks
+            ? { checks: runChecks(r, derived, policy.checks, Object.keys(policy.derive ?? {})) }
+            : {}),
         };
       });
     }

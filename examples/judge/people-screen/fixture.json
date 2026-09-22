@@ -1,0 +1,62 @@
+{
+  "tool": "people_search",
+  "input": "ASK: Current SDRs or BDRs at software companies in San Francisco or New York, in role for at most 16 months.\n---\ncontext the operator appends here is never judged",
+  "result": {
+    "output": {
+      "data": [
+        {
+          "id": "p1",
+          "name": "A. Example",
+          "title": "Sales Development Representative",
+          "company": "Acme Cloud",
+          "location": "San Francisco, CA",
+          "current_job": {
+            "start": "2026-01"
+          },
+          "skills": [
+            "Outbound",
+            "Salesforce"
+          ]
+        },
+        {
+          "id": "p2",
+          "name": "B. Example",
+          "title": "BDR",
+          "company": "Northwind SaaS",
+          "location": "New York, NY",
+          "current_job": {
+            "start": "2024-11"
+          },
+          "skills": [
+            "Cold calling"
+          ]
+        },
+        {
+          "id": "p3",
+          "name": "C. Example",
+          "title": "VP Engineering",
+          "company": "Rivet Robotics",
+          "location": "Boston, MA",
+          "current_job": {
+            "start": "2021-03"
+          },
+          "skills": [
+            "Rust"
+          ]
+        },
+        {
+          "id": "p4",
+          "name": "D. Example",
+          "title": "SDR",
+          "company": "Harbor Analytics",
+          "location": "New York, NY",
+          "skills": [
+            "Outreach"
+          ]
+        }
+      ],
+      "total": 4
+    }
+  },
+  "judge": "examples/judge/people-screen/judge.json"
+}

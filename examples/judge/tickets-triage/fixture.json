@@ -1,0 +1,38 @@
+{
+  "tool": "list_tickets",
+  "input": "-",
+  "result": {
+    "tickets": [
+      {
+        "id": 101,
+        "subject": "Charged twice this month",
+        "body": "My card shows two charges for September.",
+        "plan": "pro",
+        "created_at": "2026-09-12"
+      },
+      {
+        "id": 102,
+        "subject": "Cannot export PDF",
+        "body": "The export button spins forever.",
+        "plan": "team",
+        "created_at": "2026-09-10"
+      },
+      {
+        "id": 103,
+        "subject": "Invoice missing VAT number",
+        "body": "Our finance team needs the VAT id on the invoice.",
+        "plan": "enterprise",
+        "created_at": "2026-09-21"
+      },
+      {
+        "id": 104,
+        "subject": "Refund request",
+        "body": "Please refund the annual plan, we moved to a competitor.",
+        "plan": "pro",
+        "created_at": "2026-09-01"
+      }
+    ],
+    "page": 1
+  },
+  "judge": "examples/judge/tickets-triage/judge.json"
+}

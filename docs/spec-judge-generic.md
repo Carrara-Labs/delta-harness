@@ -155,3 +155,48 @@ Dry run: `delta judge test` prints derived values and check verdicts per row.
    recipe hash changes with a check; dry-run on the real min-tier envelope with a tenure check.
 4. Docs: `docs/cookbook-judge.md` with runnable examples (`examples/judge/*`) for several
    knowledge-work tasks; a test loads every example through the parser and the dry run.
+
+## As built (2026-09-22, codex consults 46 to 49)
+
+What differs from the draft above, and why.
+
+- **Providers.** `src/judge-providers.ts`: `typesafe`, `chat`, and `none` (a lane that runs
+  checks-only policies with no model). A chat model the price table does not know is refused at
+  boot (an unpriced judge cannot be reserved for). The chat reply must be one JSON object (a
+  fence around it is tolerated, prose is not); a chat provider claims no `model_matched` (the
+  wire echoes the requested slug). Reservations are per batch (`lane.estimate`), sized on rows
+  × questions; a request our own deadline cut is still charged.
+- **Verdict.** Every gate resolves to pass | fail | unknown before combining: a missing score is
+  unknown, never a no. Optional `reject` (per question in a policy, one number in a recipe or
+  call) opens an unknown band between it and the threshold. `combine` is accepted in policy
+  files too, over thresholded questions and checks.
+- **derive.** Ops as built: `months_between`, `days_between` (endpoints: a field or `"now"`),
+  `len` (code points or elements, bounded), `sum`. Not built, on purpose: `months_since` and
+  `days_since` (write `["field", "now"]`), `count` (`len`), `max`/`min`, `matches` (regex is
+  an unbounded evaluation surface). Dates: `YYYY-MM` or `YYYY-MM-DD` with an optional valid
+  time; `YYYY` alone, impossible dates, malformed times and spans that end before they start
+  are absent. Derived names ride the projected row as plain fields (`row.tenure_months`), may
+  not shadow a projected field, may not start with `_`, and a derive reads source fields only
+  (no derive of a derive). A declared derived name never falls back to a row field of the same
+  name.
+- **checks.** `exists` is unknown on a missing value and fails only on a present empty one
+  (null or ""). Checks decide whatever the provider does: on a failed request, an empty reply, a
+  cooldown, a missing ask, or a budget denial, the question is unknown and the checks still
+  gate. A checks-only policy makes no call, needs no ask, and reserves nothing.
+- **One clock.** `Decision.now` is read once per judgment and used for the request, the tag and
+  the tool's classification.
+- **Filter.** Only the one row list that resolved is edited, in place (any last path segment,
+  indexed or not). A bulk page is NOT filtered (one wrapper per requested id is a positional
+  contract): it falls back to tag, and the block's note says why. The draft's `policy.id` and
+  `removed_ids` were cut; the block carries `source_indices` (visible index → original) when
+  rows were removed. The untouched result goes to `judgeSourcePathFor` (its own file beside the
+  spill) before any row is removed; the judge tool's `call_id` source reads it first, and a
+  filtered call whose file is gone is refused by name rather than re-judged from the survivors.
+  A view that cannot stay whole under the result cap, or a source that cannot be written, falls
+  back to tag.
+- **Composition.** One helper (`composeRecipe`) serves the standalone tool and the required
+  fetch: under a recipe, `questions`, `derive` and `checks` are added (ids must not collide),
+  `replace: true` swaps each block supplied; the effective definition and its hash carry every
+  block. A required judgment inherits no optional block from the base policy.
+- **Telemetry.** `judge.call` carries `provider`; `judge.decision` carries `filtered`,
+  `filter_reason`, `removed` beside the `tag_*` counts.

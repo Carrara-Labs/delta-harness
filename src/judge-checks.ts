@@ -130,10 +130,21 @@ function parseDate(v: unknown): { y: number; m: number; d?: number } | undefined
   }
   if (typeof v !== "string") return undefined;
   const m =
-    /^(\d{4})-(\d{2})(?:-(\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?)?$/.exec(
+    /^(\d{4})-(\d{2})(?:-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|([+-])(\d{2}):(\d{2}))?)?)?$/.exec(
       v.trim(),
     );
   if (!m) return undefined;
+  // A time that is present must be a real time; the date is what we keep.
+  const [hh, mm, ss, , oh, om] = [m[4], m[5], m[6], m[7], m[8], m[9]].map((x) =>
+    x === undefined ? undefined : Number(x),
+  );
+  if (
+    (hh !== undefined && hh > 23) ||
+    (mm !== undefined && mm > 59) ||
+    (ss !== undefined && ss > 60)
+  )
+    return undefined;
+  if ((oh !== undefined && oh > 14) || (om !== undefined && om > 59)) return undefined;
   const y = Number(m[1]);
   const mo = Number(m[2]);
   const d = m[3] === undefined ? undefined : Number(m[3]);
