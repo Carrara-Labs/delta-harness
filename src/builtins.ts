@@ -995,11 +995,31 @@ export function builtinTools(
             description:
               "{id: {instructions, criteria?: {true, false}}}, 1 to 8 yes/no questions, each about one property visible in judge_fields",
           },
+          derive: {
+            type: "object",
+            description:
+              '{name: {months_between: [field | "now", field | "now"]} | {days_between: [...]} | {len: field} | {sum: field}}: values computed from the full row before the judge reads it (a tenure in months, a count, a length, a total); the judge sees them as fields and checks can read them',
+          },
+          checks: {
+            type: "object",
+            description:
+              "{id: {lte: [field, number]} | lt | gt | gte | {eq: [field, value]} | ne | {in: [field, [values]]} | {exists: field}}: rules decided in code, no judge call; each gates the verdict like a question; a missing value is unknown, never a no",
+          },
           combine: {
             type: "object",
-            description: "{all: [ids]} or {any: [ids]}; default: all questions",
+            description: "{all: [ids]} or {any: [ids]} over question and check ids; default: all",
           },
           threshold: { type: "number", description: "probability that counts as yes, default 0.5" },
+          reject: {
+            type: "number",
+            description:
+              "below this a score is a no; between it and threshold the row is unknown (default = threshold)",
+          },
+          replace: {
+            type: "boolean",
+            description:
+              "with recipe: swap the recipe's questions/derive/checks for yours instead of adding to them",
+          },
           return: { type: "string", enum: ["matches", "scores", "counts"] },
           recipe: { type: "string", description: "a saved recipe name to start from" },
           save: {

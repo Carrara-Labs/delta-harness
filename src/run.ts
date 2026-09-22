@@ -19,6 +19,7 @@ import { expandImageMarkers } from "./files";
 import { hydrate, type RecalledMemory, recallAgentMemory } from "./hydrate";
 import type { Decision } from "./judge";
 import {
+  filterResult,
   type JudgeLane,
   type JudgeToolRails,
   kindMatches,
@@ -27,6 +28,7 @@ import {
   resolveRows,
   resolveThreadAsk,
   TAG_BLOCK_MAX,
+  type TagOutcome,
   tagResult,
 } from "./judge";
 import { fsRecipeStore } from "./judge-recipes";
@@ -62,6 +64,7 @@ import {
   elide,
   elidedArgsRejection,
   type JudgeRail,
+  judgeSourcePathFor,
   spillPathFor,
   spillRunPrefix,
   type ToolCtx,
@@ -631,6 +634,19 @@ export async function executeRun(
                         )
                         .get(run.id, callId) as { tool: string; result: string | null } | null;
                       if (!row || row.result == null) return null;
+                      // A filtering judge kept the untouched result in its own file: that is the
+                      // source, rows it removed included.
+                      for (const root of [scratchRoot, resolve(deps.workspace)]) {
+                        try {
+                          const full = readFileSync(
+                            judgeSourcePathFor(root, run.id, callId),
+                            "utf8",
+                          );
+                          if (full) return { tool: row.tool, result: full };
+                        } catch {
+                          /* not filtered under this root */
+                        }
+                      }
                       if (row.result.includes("full output saved to ")) {
                         for (const root of [scratchRoot, resolve(deps.workspace)]) {
                           try {
@@ -1899,7 +1915,7 @@ async function execCall(
         call_id: call.id,
         skipped: "budget",
         rows_in: 0,
-        ...(judgePolicy.mode === "tag" ? { tagged: false } : {}),
+        ...(judgePolicy.mode !== "shadow" ? { tagged: false } : {}),
         ...(perCall ? { origin: "require", effective_hash: perCall.effective_hash } : {}),
       });
       return undefined;
@@ -1928,14 +1944,14 @@ async function execCall(
         call_id: call.id,
         skipped: "error",
         "error.message": String(e).slice(0, 200),
-        ...(judgePolicy.mode === "tag" ? { tagged: false } : {}),
+        ...(judgePolicy.mode !== "shadow" ? { tagged: false } : {}),
         ...(perCall ? { origin: "require", effective_hash: perCall.effective_hash } : {}),
       });
       return undefined;
     }
   };
   const recordDecision = (decision: Decision, extra: Record<string, unknown> = {}) => {
-    const { scores, row_scores: _rowScores, ...rest } = decision;
+    const { scores, row_scores: _rowScores, now: _now, ...rest } = decision;
     events.emit("judge.decision", spine, { ...rest, ...extra, scores: JSON.stringify(scores) });
   };
   /** The arguments as PARSED for execution, so the commit-time elision never parses twice. */
@@ -2004,8 +2020,11 @@ async function execCall(
         }
         const th = perCall.threshold;
         const rj = perCall.reject ?? th;
+        // Every optional block is the judgment's own: a block the call did not carry is absent,
+        // never inherited from the operator's base policy outside the effective hash.
+        const { derive: _bd, checks: _bc, reject: _br, combine: _bk, ...baseRest } = basePolicy;
         judgePolicy = {
-          ...basePolicy,
+          ...baseRest,
           row_fields: perCall.judge_fields,
           questions: perCall.questions,
           threshold: Object.fromEntries(Object.keys(perCall.questions).map((q) => [q, th])),
@@ -2088,23 +2107,49 @@ async function execCall(
         ? { gap: selfCapGap(result) }
         : {}),
     });
-    // Tag mode: judge now, splice the verdict into the head of the result, then cap as usual.
-    // A refused or failed call has no rows: nothing to judge, nothing to record.
-    if (judgePolicy?.mode === "tag" && !result.startsWith("[tool error]")) {
+    // Tag and filter modes: judge now, mark the result, then cap as usual. A refused or failed
+    // call has no rows: nothing to judge, nothing to record.
+    if (judgePolicy && judgePolicy.mode !== "shadow" && !result.startsWith("[tool error]")) {
       const decision = await runJudge();
       if (decision) {
         // The block must fit inside what a cap keeps at the head (capAndSpill keeps 60% of the
         // cap there), whole or not at all.
         const cap = deps.toolResultCap ?? 20_000;
-        const tag = tagResult(
-          result,
-          judgePolicy,
-          decision,
-          Math.min(TAG_BLOCK_MAX, Math.floor(cap * 0.6)),
-          cap,
-        );
+        const jp = judgePolicy;
+        const tagged = () =>
+          tagResult(result, jp, decision, Math.min(TAG_BLOCK_MAX, Math.floor(cap * 0.6)), cap);
+        let filter: { removed: number } | { reason: string } | undefined;
+        let tag: TagOutcome;
+        if (judgePolicy.mode === "filter") {
+          // The untouched result lands in its own file BEFORE any row is removed; a filtered
+          // view that cannot be kept whole under the cap, or a source that cannot be written,
+          // falls back to tagging (indices over an elided view would lie).
+          const full = judgeSourcePathFor(ctx.scratchDir ?? ctx.workspace, run.id, call.id);
+          let kept = false;
+          try {
+            await Bun.write(full, result);
+            kept = true;
+          } catch {
+            /* fall back to tag */
+          }
+          const f = kept
+            ? filterResult(result, judgePolicy, decision, full, cap)
+            : { reason: "spill" as const };
+          if ("text" in f) {
+            tag = f;
+            filter = { removed: f.counts.rejected };
+          } else {
+            filter = { reason: f.reason };
+            tag = tagged();
+          }
+        } else tag = tagged();
         if ("text" in tag) result = tag.text;
         recordDecision(decision, {
+          ...(filter
+            ? "removed" in filter
+              ? { filtered: true, removed: filter.removed }
+              : { filtered: false, filter_reason: filter.reason }
+            : {}),
           // The block's own verdict counts (the classifier over every question), which the shadow
           // counter rows_would_filter (below EVERY threshold) does not reflect.
           ...("text" in tag
@@ -2177,7 +2222,7 @@ async function execCall(
     insertMessage(db, run, { role: "tool", tool_call_id: call.id, content: result });
     persistActive(); // tool activations commit atomically with the result
   })();
-  if (judgePolicy && judgePolicy.mode !== "tag") {
+  if (judgePolicy?.mode === "shadow") {
     const decision = await runJudge();
     if (decision) recordDecision(decision);
   }

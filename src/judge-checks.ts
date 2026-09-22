@@ -28,6 +28,7 @@ export const DERIVE_MAX = 16;
 export const CHECKS_MAX = 16;
 /** Elements a derive walks before it gives up (unknown), so a hostile row cannot buy CPU. */
 const ARRAY_MAX = 1_000;
+const STRING_MAX = 100_000;
 /** A date endpoint may be a field or the evaluation's clock. */
 export const NOW = "now";
 
@@ -35,7 +36,8 @@ const DERIVE_OPS = new Set(["months_between", "days_between", "len", "sum"]);
 const CHECK_OPS = new Set(["lt", "lte", "gt", "gte", "eq", "ne", "in", "exists"]);
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
-const isIdent = (s: string) => /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(s);
+const RESERVED = /^(__proto__|constructor|prototype)$/;
+const isIdent = (s: string) => /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(s) && !RESERVED.test(s);
 const isRef = (v: unknown): v is string =>
   typeof v === "string" &&
   /^[A-Za-z_][\w-]*(?:\[\d+\])?(?:\.[A-Za-z_][\w-]*(?:\[\d+\])?)*$/.test(v);
@@ -50,7 +52,9 @@ export function parseDerive(v: unknown, at: (m: string) => Error = (m) => new Er
   if (Object.keys(v).length > DERIVE_MAX) throw at(`derive: at most ${DERIVE_MAX} values`);
   const out: Derive = {};
   for (const [name, op] of Object.entries(v)) {
-    if (!isIdent(name)) throw at(`derive "${name}" must be an identifier`);
+    // Leading underscores are the engine's (`_clipped`, `_truncated` ride the projected row).
+    if (!isIdent(name) || name.startsWith("_"))
+      throw at(`derive "${name}" must be an identifier not starting with _`);
     const key = isObj(op) && Object.keys(op).length === 1 ? Object.keys(op)[0] : undefined;
     if (!key || !DERIVE_OPS.has(key))
       throw at(`derive "${name}" must be one of ${[...DERIVE_OPS].join(", ")}`);
@@ -94,22 +98,22 @@ export function parseChecks(v: unknown, at: (m: string) => Error = (m) => new Er
   return out;
 }
 
-/** Every field a derive or check reads (derived names and `now` excluded). */
+/** Every SOURCE field a derive or check reads. A derive reads source fields only (no derive
+ * of a derive); `now` is a clock, not a field, and only in a date endpoint. A check may read a
+ * derived name, which is not a source field. */
 export function refsOf(derive: Derive | undefined, checks: Checks | undefined): string[] {
   const refs = new Set<string>();
   const derived = new Set(Object.keys(derive ?? {}));
-  const add = (r: unknown) => {
-    if (typeof r === "string" && r !== NOW && !derived.has(r)) refs.add(r);
-  };
   for (const op of Object.values(derive ?? {})) {
     const [key, arg] = Object.entries(op)[0] as [string, unknown];
-    if (key === "months_between" || key === "days_between")
-      for (const a of arg as unknown[]) add(a);
-    else add(arg);
+    if (key === "months_between" || key === "days_between") {
+      for (const a of arg as string[]) if (a !== NOW) refs.add(a);
+    } else refs.add(arg as string);
   }
   for (const op of Object.values(checks ?? {})) {
     const [key, arg] = Object.entries(op)[0] as [string, unknown];
-    add(key === "exists" ? arg : (arg as unknown[])[0]);
+    const r = (key === "exists" ? arg : (arg as unknown[])[0]) as string;
+    if (!derived.has(r)) refs.add(r);
   }
   return [...refs];
 }
@@ -125,7 +129,10 @@ function parseDate(v: unknown): { y: number; m: number; d?: number } | undefined
     return { y: t.getUTCFullYear(), m: t.getUTCMonth() + 1, d: t.getUTCDate() };
   }
   if (typeof v !== "string") return undefined;
-  const m = /^(\d{4})-(\d{2})(?:-(\d{2}))?(?:[T ].*)?$/.exec(v.trim());
+  const m =
+    /^(\d{4})-(\d{2})(?:-(\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?)?$/.exec(
+      v.trim(),
+    );
   if (!m) return undefined;
   const y = Number(m[1]);
   const mo = Number(m[2]);
@@ -158,8 +165,8 @@ export function deriveRow(
       if (v !== undefined && v < 0) v = undefined;
     } else if ("len" in op) {
       const x = getPath(row, op.len);
-      if (typeof x === "string")
-        v = [...x].length; // code points, not UTF-16 units
+      if (typeof x === "string" && x.length <= STRING_MAX)
+        v = [...x].length; // code points
       else if (Array.isArray(x) && x.length <= ARRAY_MAX) v = x.length;
     } else {
       const x = getPath(row, op.sum);
@@ -172,22 +179,25 @@ export function deriveRow(
   return out;
 }
 
-/** Evaluate every check on a row and its derived values. A missing or mistyped operand is
- * unknown; `exists` is the one rule that reads absence as a finding, because the full row is on
- * hand (a field this row never carried is genuinely absent). */
+/** Evaluate every check on a row and its derived values. A declared derived name reads ONLY the
+ * derived result (a derive that could not compute is undefined, never the row's own field of
+ * that name). A missing or mistyped operand is unknown; `exists` fails only on a value that is
+ * present and empty (null or ""), since an undefined value is missing evidence like any other. */
 export function runChecks(
   row: Record<string, unknown>,
   derived: Record<string, number>,
   checks: Checks,
+  declared: Iterable<string> = Object.keys(derived),
 ): Record<string, CheckState> {
   const out: Record<string, CheckState> = {};
-  const read = (r: string) => (Object.hasOwn(derived, r) ? derived[r] : getPath(row, r));
+  const names = new Set(declared);
+  const read = (r: string) => (names.has(r) ? derived[r] : getPath(row, r));
   for (const [name, op] of Object.entries(checks)) {
     const [key, arg] = Object.entries(op)[0] as [string, unknown];
     let s: CheckState = "unknown";
     if (key === "exists") {
       const v = read(arg as string);
-      s = v === undefined || v === null || v === "" ? "fail" : "pass";
+      s = v === undefined ? "unknown" : v === null || v === "" ? "fail" : "pass";
     } else {
       const [ref, rhs] = arg as [string, unknown];
       const v = read(ref);

@@ -17,6 +17,7 @@ import { Exporter } from "../src/exporter";
 import {
   buildRequest,
   type Decision,
+  filterResult,
   getPath,
   JudgeLane,
   type JudgePolicy,
@@ -117,7 +118,7 @@ describe("judge.json validation", () => {
       p.questions = { fits: { type: "choice", instructions: "x", criteria: {} } };
     }, "only type noul");
     bad((p) => {
-      p.mode = "filter";
+      p.mode = "drop";
     }, "mode must be shadow");
     bad((p) => {
       p.threshold = { nope: 0.5 };
@@ -443,8 +444,8 @@ describe("state assembly", () => {
       parseJudgeFile(withRows({ ask: { from: "run.input", after: "Q:", thread: 2 } })),
     ).toThrow("ask.thread needs ask.until");
     expect(() => parseJudgeFile(withRows({ bulk: 7 }))).toThrow("bulk must be a dot path");
-    expect(() => parseJudgeFile(withRows({ mode: "filter" }))).toThrow(
-      "mode must be shadow or tag",
+    expect(() => parseJudgeFile(withRows({ mode: "drop" }))).toThrow(
+      "mode must be shadow, tag or filter",
     );
     expect(() => parseJudgeFile(withRows({ mode: "tag", threshold: undefined }))).toThrow(
       "mode tag needs a threshold",
@@ -795,6 +796,7 @@ const decisionStub = (p: JudgePolicy): Decision => ({
   input_tokens: 0,
   latency_ms: 0,
   model: "m",
+  now: 0,
 });
 const rowsN = (n: number) => Array.from({ length: n }, (_, i) => ({ headline: `h${i}` }));
 
@@ -1406,5 +1408,175 @@ describe("the provider spec", () => {
     expect(
       loadConfig({ DELTA_WORKSPACE: ws, DELTA_JUDGE_KEY: "k", DELTA_JUDGE_EGRESS: "1" }).judge,
     ).toMatchObject({ kind: "typesafe", model: "jev-1.13.0" });
+  });
+});
+
+describe("filter mode", () => {
+  const search = (payload: string): ToolDef => ({
+    name: "search",
+    description: "search",
+    parameters: { type: "object", properties: {} },
+    idempotent: true,
+    execute: async () => payload,
+  });
+  const payload =
+    '{"output":{"data":[{"headline":"PM","location":"Paris"},{"headline":"Eng","location":"Lyon"}]}}';
+  const fp = (over: Partial<JudgePolicy> = {}): JudgePolicy => ({
+    ...policy1(),
+    mode: "filter",
+    threshold: { fits: 0.5 },
+    ...over,
+  });
+  const decide = (rowScores: [number, Record<string, number>][], rowsIn: number): Decision => ({
+    policy: "p",
+    mode: "filter",
+    tool: "search",
+    call_id: "c",
+    rows_in: rowsIn,
+    rows_judged: rowScores.length,
+    rows_abstained: rowsIn - rowScores.length,
+    rows_empty: 0,
+    rows_capped: 0,
+    rows_would_filter: 0,
+    scores: rowScores.map(([i, s]) => [i, s.fits ?? 0]),
+    row_scores: rowScores,
+    calls: 1,
+    cost_usd: 0,
+    charged_usd: 0,
+    input_tokens: 0,
+    latency_ms: 0,
+    model: "m",
+    now: 0,
+  });
+  test("removes rejected object rows from the one list that resolved; unknown rows stay; indices are over the visible rows", () => {
+    const result = JSON.stringify({
+      total: 4,
+      output: {
+        data: [
+          { headline: "PM a", location: "Paris" },
+          { headline: "Eng", location: "Lyon" },
+          { headline: "PM b", location: "Paris" },
+          { headline: "?", location: "Nice" },
+        ],
+      },
+    });
+    const d = decide(
+      [
+        [0, { fits: 0.9 }],
+        [1, { fits: 0.1 }],
+        [2, { fits: 0.8 }],
+      ],
+      4,
+    );
+    const f = filterResult(result, fp(), d, "/spill/x.judge-source.txt");
+    expect("text" in f).toBe(true);
+    if (!("text" in f)) return;
+    const out = JSON.parse(f.text);
+    expect(Object.keys(out)[0]).toBe("_judge");
+    expect(out.output.data.map((r: { headline: string }) => r.headline)).toEqual([
+      "PM a",
+      "PM b",
+      "?",
+    ]);
+    expect(out.total).toBe(4); // counts elsewhere untouched
+    expect(out._judge).toMatchObject({
+      mode: "filter",
+      rows: 4,
+      kept: 3,
+      removed: 1,
+      matched: [0, 1],
+      unknown: [2],
+      source_indices: [0, 2, 3],
+      full: "/spill/x.judge-source.txt",
+    });
+    expect(f.counts).toEqual({ matched: 2, rejected: 1, unknown: 1 });
+  });
+  test("columnar tuples are kept whole with their header; bulk pages, an over-cap view, an empty list and a tagged result fall back", () => {
+    const columnar = JSON.stringify({
+      output: {
+        data: [
+          ["PM", "Paris", "extra"],
+          ["Eng", "Lyon", "extra"],
+        ],
+        data_columns: ["headline", "location", "untouched"],
+      },
+    });
+    const d = decide(
+      [
+        [0, { fits: 0.9 }],
+        [1, { fits: 0.1 }],
+      ],
+      2,
+    );
+    const f = filterResult(columnar, fp(), d, "/f");
+    if (!("text" in f)) throw new Error(f.reason);
+    const out = JSON.parse(f.text);
+    expect(out.output.data).toEqual([["PM", "Paris", "extra"]]);
+    expect(out.output.data_columns).toEqual(["headline", "location", "untouched"]);
+    // every row rejected: the list is empty and valid
+    const all = filterResult(
+      columnar,
+      fp(),
+      decide(
+        [
+          [0, { fits: 0.1 }],
+          [1, { fits: 0.1 }],
+        ],
+        2,
+      ),
+      "/f",
+    );
+    if (!("text" in all)) throw new Error(all.reason);
+    expect(JSON.parse(all.text).output.data).toEqual([]);
+    expect(JSON.parse(all.text)._judge.kept).toBe(0);
+    const bulk = JSON.stringify({
+      _bulk: true,
+      output: { data: [[{ headline: "PM" }], [{ headline: "Eng" }]] },
+    });
+    expect(filterResult(bulk, fp({ bulk: "_bulk" }), d, "/f")).toEqual({ reason: "bulk" });
+    expect(filterResult(columnar, fp(), d, "/f", 50)).toEqual({ reason: "cap" });
+    expect(
+      filterResult('{"_judge":{},"output":{"data":[{"headline":"x"}]}}', fp(), d, "/f"),
+    ).toEqual({
+      reason: "shape",
+    });
+    expect(filterResult("[1,2]", fp(), d, "/f")).toEqual({ reason: "shape" });
+  });
+  test("run loop: the model reads the filtered rows, the journal holds them, the untouched result is in the engine's file and is what a call_id source resolves to", async () => {
+    const ws = mkdtempSync(join(tmpdir(), "delta-judge-filter-"));
+    let turn = 0;
+    let seen = "";
+    const chat = async (req: { messages: { role: string; content?: string }[] }) => {
+      if (turn++ === 0) return toolCallResult("search", {}, "call_f1");
+      seen = String(req.messages.find((m) => m.role === "tool")?.content ?? "");
+      return textResult("done");
+    };
+    const { client } = fakeClient((r) => (String(r.headline).startsWith("PM") ? 0.8 : 0.2));
+    const judge = new JudgeLane({ policies: [fp()], provider: fakeProvider(client, 1_000, "m") });
+    const deps = makeDeps(chat as never, new Map([["search", search(payload)]]), {
+      workspace: ws,
+      judge,
+    });
+    const queue = new Queue(deps);
+    const done = await queue.wait(queue.enqueue({ input: "QUESTION: find PMs in Paris" }).id);
+    expect(done.status).toBe("done");
+    const out = JSON.parse(seen);
+    expect(out._judge).toMatchObject({ mode: "filter", removed: 1, kept: 1, matched: [0] });
+    expect(out.output.data).toEqual([JSON.parse(payload).output.data[0]]);
+    const journal = deps.db
+      .query("SELECT result FROM journal WHERE run_id = ? AND call_id = 'call_f1'")
+      .get(done.id) as { result: string };
+    expect(journal.result).toBe(seen);
+    expect(readFileSync(out._judge.full, "utf8")).toBe(payload);
+    const ev = deps.db
+      .query("SELECT data FROM events WHERE run_id = ? AND type = 'judge.decision'")
+      .all(done.id) as { data: string }[];
+    expect(JSON.parse(ev[0]?.data ?? "{}")).toMatchObject({
+      mode: "filter",
+      filtered: true,
+      removed: 1,
+      tagged: true,
+      tag_rejected: 1,
+    });
   });
 });

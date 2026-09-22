@@ -49,6 +49,8 @@ describe("derive", () => {
     expect(deriveRow({ start: "March 2024" }, d, NOW)).toEqual({});
     expect(deriveRow({}, d, NOW)).toEqual({});
     expect(deriveRow({ start: "2026-09-22T10:00:00Z" }, d, NOW)).toEqual({ t: 0 });
+    expect(deriveRow({ start: "2026-01 Tgarbage" }, d, NOW)).toEqual({});
+    expect(deriveRow({ start: "2026-01-05T10:00" }, d, NOW)).toEqual({ t: 8 });
   });
   test("len counts code points or elements, sum adds finite numbers only, big arrays give up", () => {
     const d = parseDerive({
@@ -72,6 +74,8 @@ describe("derive", () => {
     expect(() => parseDerive({ x: { months_between: ["a"] } })).toThrow("takes [field");
     expect(() => parseDerive({ x: { months_between: ["now", "now"] } })).toThrow("both endpoints");
     expect(() => parseDerive({ "bad-name": { len: "a" } })).toThrow("identifier");
+    expect(() => parseDerive({ _clipped: { len: "a" } })).toThrow("not starting with _");
+    expect(() => parseChecks({ constructor: { exists: "a" } })).toThrow("identifier");
     expect(() => parseDerive({ x: { len: "a", sum: "b" } })).toThrow("must be one of");
     expect(() => parseDerive({})).toThrow("non-empty");
     expect(() =>
@@ -106,9 +110,13 @@ describe("checks", () => {
       senior: "unknown",
       sf: "unknown",
       ic: "unknown", // a number is not comparable to a string: no coercion
-      has_school: "fail",
+      has_school: "unknown", // absent is missing evidence; only a present empty value fails
       flagged: "unknown",
     });
+    expect(runChecks({ school: null }, {}, c).has_school).toBe("fail");
+    // a declared derived name reads the derived result only: a failed derive never falls back to
+    // a row field of the same name
+    expect(runChecks({ tenure: 3 }, {}, c, ["tenure"]).short).toBe("unknown");
     expect(runChecks({ tenure: "9" }, {}, c).short).toBe("unknown"); // "9" is not 9
   });
   test("parse refuses bad shapes and lists what every rule reads", () => {
@@ -122,6 +130,12 @@ describe("checks", () => {
         { a: { lte: ["t", 16] }, b: { exists: "school" } },
       ),
     ).toEqual(["current_job.start", "experiences", "school"]);
+    // a derive reads source fields only: naming another derived value is reading a field
+    expect(refsOf({ a: { len: "secret" }, secret: { len: "x" } }, undefined)).toEqual([
+      "secret",
+      "x",
+    ]);
+    expect(refsOf({ now: { len: "now" } }, undefined)).toEqual(["now"]); // now is a clock only in a date endpoint
   });
 });
 
@@ -363,5 +377,108 @@ describe("policies, recipes and calls carrying checks", () => {
       store as never,
     );
     expect(Object.keys(swapped.checks ?? {})).toEqual(["sf"]);
+  });
+});
+
+describe("checks decide without the provider", () => {
+  test("a failed provider, a scoreless reply and a cooldown still let the checks reject or accept; combine works in a file policy", async () => {
+    const result = JSON.stringify({
+      output: {
+        data: [
+          { headline: "a", current_job: { start: "2026-03" } },
+          { headline: "b", current_job: { start: "2023-03" } },
+        ],
+      },
+    });
+    const p = policy();
+    const down = new JudgeLane({
+      policies: [],
+      provider: fakeProvider(async () => ({
+        ok: false,
+        error: "x",
+        class: "transient",
+        latencyMs: 1,
+      })),
+      now: () => NOW,
+    });
+    const d = await down.judge(p, { result, runInput: "", callId: "c" }, () => {});
+    expect(d.rows_judged).toBe(2);
+    const t = tagResult(result, p, d);
+    // the question is unknown for both rows; the tenure check decides what it can
+    expect("text" in t && JSON.parse(t.text)._judge).toMatchObject({
+      matched: [],
+      rejected: [1],
+      unknown: [0],
+    });
+    const silent = new JudgeLane({
+      policies: [],
+      provider: fakeProvider(async () => ({
+        ok: true,
+        scores: {},
+        inputTokens: 1,
+        costUsd: 0,
+        model: "m",
+        latencyMs: 1,
+      })),
+      now: () => NOW,
+    });
+    const d2 = await silent.judge(p, { result, runInput: "", callId: "c" }, () => {});
+    expect(d2.rows_judged).toBe(2);
+    const any = { ...p, combine: { any: ["fits", "tenure_ok"] } };
+    const t2 = tagResult(result, any, d2);
+    expect("text" in t2 && JSON.parse(t2.text)._judge).toMatchObject({
+      matched: [0],
+      rejected: [],
+      unknown: [1],
+    });
+    const parsed = parseJudgeFile(
+      JSON.stringify({
+        version: 1,
+        policies: {
+          p: {
+            on: "tool.result",
+            tool: "search",
+            rows: "output.data",
+            row_fields: ["headline", "current_job.start"],
+            ask: { literal: "x" },
+            questions: { fits: { instructions: "?" } },
+            derive: { tenure_months: { months_between: ["current_job.start", "now"] } },
+            checks: { ok: { lte: ["tenure_months", 16] } },
+            combine: { any: ["fits", "ok"] },
+            threshold: { fits: 0.5 },
+            mode: "tag",
+          },
+        },
+      }),
+    ).policies[0];
+    expect(parsed?.combine).toEqual({ any: ["fits", "ok"] });
+  });
+  test("one clock: the tenure the judge was shown is the tenure the verdict uses", async () => {
+    const jan = Date.UTC(2026, 0, 15);
+    let shown: unknown;
+    const lane = new JudgeLane({
+      policies: [],
+      provider: fakeProvider(async (b) => {
+        shown = b.rows[0]?.tenure_months;
+        return {
+          ok: true,
+          scores: { fits__0: 0.9 },
+          inputTokens: 1,
+          costUsd: 0,
+          model: "m",
+          latencyMs: 1,
+        };
+      }),
+      now: () => jan,
+    });
+    const p = policy({ checks: { tenure_ok: { lte: ["tenure_months", 1] } } });
+    const result = JSON.stringify({
+      output: { data: [{ headline: "a", current_job: { start: "2026-01" } }] },
+    });
+    const d = await lane.judge(p, { result, runInput: "", callId: "c" }, () => {});
+    expect(shown).toBe(0);
+    expect(d.now).toBe(jan);
+    const t = tagResult(result, p, d);
+    expect("text" in t && JSON.parse(t.text)._judge.matched).toEqual([0]); // September's clock would reject
   });
 });

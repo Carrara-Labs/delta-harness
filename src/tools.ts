@@ -195,6 +195,13 @@ export function spillPathFor(workspace: string, runId: string, callId: string): 
   return `${workspace}/.delta/spill/${safe(runId)}.${safe(callId)}.txt`;
 }
 
+/** Where a filtering judge keeps the UNTOUCHED result of a call (the rows it removed included):
+ * its own file beside the spill, never the spill path itself (a later cap of the filtered view
+ * must not overwrite the source). The judge tool resolves `source.call_id` from here first. */
+export function judgeSourcePathFor(workspace: string, runId: string, callId: string): string {
+  return spillPathFor(workspace, runId, callId).replace(/\.txt$/, ".judge-source.txt");
+}
+
 /** The sanitized `<runId>.` filename prefix spill files carry — one definition beside
  *  spillPathFor, so the exhaustion handoff (run.ts) enumerates exactly what capAndSpill
  *  wrote for this run and nothing else. */

@@ -116,8 +116,10 @@ export type JudgePolicy = {
    * is unknown. Default = the threshold (binary). */
   reject?: Record<string, number>;
   /** `shadow`: score and record, the result untouched. `tag`: the same judgment, and its verdict
-   * is spliced into the result's head before the model reads it (rows untouched, indices only). */
-  mode: "shadow" | "tag";
+   * is spliced into the result's head before the model reads it (rows untouched, indices only).
+   * `filter`: as tag, and the rejected rows are removed from the list (the untouched result is
+   * kept in an engine-owned file the block names). */
+  mode: "shadow" | "tag" | "filter";
   /** Per question, in (0,1). In shadow it only counts `rows_would_filter`. Never empty. */
   threshold?: Record<string, number>;
   /** Rows per request (1..20). Small batches limit cross-row contamination by a hostile row. */
@@ -200,6 +202,7 @@ const POLICY_KEYS: ReadonlySet<string> = new Set([
   "derive",
   "checks",
   "reject",
+  "combine",
   "row_fields",
   "ask",
   "questions",
@@ -423,6 +426,26 @@ function parseToolRails(v: unknown): JudgeToolRails {
   };
 }
 
+/** `{all: [ids]}` or `{any: [ids]}` over known question and check ids, each once. */
+export function parseCombine(
+  v: unknown,
+  ids: Record<string, unknown>,
+  at: (m: string) => Error = (m) => new Error(m),
+): { all?: string[]; any?: string[] } {
+  if (!isObj(v) || Object.hasOwn(v, "all") === Object.hasOwn(v, "any"))
+    throw at('combine must be {"all": [...]} or {"any": [...]}');
+  const key = Object.hasOwn(v, "all") ? "all" : "any";
+  const list = v[key];
+  if (
+    !Array.isArray(list) ||
+    !list.length ||
+    !list.every((q) => typeof q === "string" && Object.hasOwn(ids, q))
+  )
+    throw at(`combine.${key} must list known question or check ids`);
+  if (new Set(list).size !== list.length) throw at(`combine.${key} lists an id twice`);
+  return { [key]: list as string[] };
+}
+
 /** The rules a definition must meet wherever it is written (judge.json, a recipe, a tool call):
  * question and check ids share one namespace; a derived name may not shadow a projected field;
  * every field a derive or check reads is one the judge may read; a question may name derived
@@ -562,8 +585,10 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     };
   }
   checkDefinition(v.row_fields as string[], questions, derive, checks, at);
-  if (v.mode !== undefined && v.mode !== "shadow" && v.mode !== "tag")
-    throw at("mode must be shadow or tag");
+  const combine =
+    v.combine === undefined ? undefined : parseCombine(v.combine, { ...questions, ...checks }, at);
+  if (v.mode !== undefined && v.mode !== "shadow" && v.mode !== "tag" && v.mode !== "filter")
+    throw at("mode must be shadow, tag or filter");
   let threshold: Record<string, number> | undefined;
   if (v.threshold !== undefined) {
     if (!isObj(v.threshold)) throw at("threshold must be an object");
@@ -594,8 +619,8 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
   const maxRows = v.max_rows ?? JUDGE_DEFAULTS.max_rows;
   if (!Number.isInteger(maxRows) || (maxRows as number) < 1 || (maxRows as number) > ROWS_MAX)
     throw at(`max_rows must be an integer 1..${ROWS_MAX}`);
-  if (v.mode === "tag" && !threshold && !checks)
-    throw at("mode tag needs a threshold or checks (what counts as a match)");
+  if (v.mode !== undefined && v.mode !== "shadow" && !threshold && !checks)
+    throw at(`mode ${v.mode} needs a threshold or checks (what counts as a match)`);
   let require: RequireRule | undefined;
   if (v.require !== undefined) {
     const r = v.require;
@@ -623,7 +648,8 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
       throw at("require.arg must be an argument name");
     if (typeof r.default !== "string" || !/^[a-z0-9][a-z0-9-]{1,48}$/.test(r.default))
       throw at("require.default must be a recipe name");
-    if (v.mode !== "tag") throw at("require needs mode tag (the judgment tags the result)");
+    if (v.mode !== "tag" && v.mode !== "filter")
+      throw at("require needs mode tag or filter (the judgment marks the result)");
     if (r.hint !== undefined && (typeof r.hint !== "string" || r.hint.length > 400))
       throw at("require.hint must be a string of at most 400 chars");
     require = {
@@ -649,7 +675,8 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     ...(derive ? { derive } : {}),
     ...(checks ? { checks } : {}),
     ...(reject ? { reject } : {}),
-    mode: (v.mode ?? "shadow") as "shadow" | "tag",
+    ...(combine ? { combine } : {}),
+    mode: (v.mode ?? "shadow") as JudgePolicy["mode"],
     ...(threshold ? { threshold } : {}),
     batch: batch as number,
     max_rows: maxRows as number,
@@ -859,7 +886,7 @@ export function classifyRow(
 
 export type TagOutcome =
   | { text: string; counts: { matched: number; rejected: number; unknown: number } }
-  | { reason: "nothing" | "shape" | "cap" };
+  | { reason: "nothing" | "shape" | "cap" | "bulk" | "spill" };
 
 /** `maxChars` bounds the head (what a cap keeps); `maxTotal` bounds the whole tagged result:
  * a page the producer sized to sit just under the result cap must not be pushed over it by the
@@ -908,6 +935,7 @@ export function tagResult(
           mode,
           (q) => th[q] ?? 0,
           (q) => policy.reject?.[q] ?? th[q] ?? 0,
+          d.now,
         )
       : { verdict: "unknown" as const };
     if (v.verdict === "match") matched.push(i);
@@ -945,6 +973,85 @@ export function tagResult(
 
 // --- the wire ---
 
+/** Filter mode: the same verdict as tag, and the rejected rows are REMOVED from the one row list
+ * that resolved (object rows or columnar tuples, kept as they were; the header untouched). A bulk
+ * page is a positional contract (one wrapper per requested id), so it is never filtered: the
+ * caller falls back to tag. Unknown rows stay. The caller has already written the untouched
+ * result to `full` (an engine-owned file) or does not call this at all. */
+export function filterResult(
+  result: string,
+  policy: JudgePolicy,
+  d: Decision,
+  full: string,
+  maxTotal = Number.POSITIVE_INFINITY,
+): TagOutcome {
+  if (d.rows_judged === 0 || d.rows_in === 0 || (!policy.threshold && !policy.checks))
+    return { reason: "nothing" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(result);
+  } catch {
+    return { reason: "shape" };
+  }
+  if (!isObj(parsed) || Object.hasOwn(parsed, "_judge")) return { reason: "shape" };
+  const at = resolveRowsAt(parsed, policy);
+  if (!at) return { reason: "shape" };
+  if (at.bulk) return { reason: "bulk" };
+  const segs = at.path.split(".");
+  const last = segs.pop() ?? "";
+  const parent = segs.length ? getPath(parsed, segs.join(".")) : parsed;
+  if (!isObj(parent) || !isIdent(last) || !Array.isArray(parent[last])) return { reason: "shape" };
+  const th = policy.threshold ?? {};
+  const combine = policy.combine;
+  const mode: "all" | "any" = combine?.any ? "any" : "all";
+  const gate = combine?.any ??
+    combine?.all ?? [...Object.keys(th), ...Object.keys(policy.checks ?? {})];
+  const verdict = new Map<number, Verdict["verdict"]>();
+  for (const [i, scores] of d.row_scores) {
+    const row = at.rows[i];
+    if (!row) continue;
+    verdict.set(
+      i,
+      classifyRow(
+        row,
+        scores,
+        policy,
+        gate,
+        mode,
+        (q) => th[q] ?? 0,
+        (q) => policy.reject?.[q] ?? th[q] ?? 0,
+        d.now,
+      ).verdict,
+    );
+  }
+  const keep: number[] = [];
+  for (let i = 0; i < at.source.length; i++) if (verdict.get(i) !== "reject") keep.push(i);
+  const matched: number[] = [];
+  const unknown: number[] = [];
+  for (const [vis, orig] of keep.entries())
+    (verdict.get(orig) === "match" ? matched : unknown).push(vis);
+  const removed = at.source.length - keep.length;
+  const block = {
+    mode: "filter",
+    policy: policy.name,
+    ...(policy.threshold ? { threshold: policy.threshold } : {}),
+    ...(policy.checks ? { checks: Object.keys(policy.checks) } : {}),
+    ...(combine ? { combine } : {}),
+    rows: at.source.length,
+    kept: keep.length,
+    removed,
+    matched,
+    unknown,
+    ...(removed ? { source_indices: keep } : {}),
+    full,
+    note: `Rows the judge rejected were removed from the list at ${at.path}; indices refer to the rows now visible; unknown rows were kept; counts elsewhere in the result are unchanged; the untouched result is the file at full.`,
+  };
+  parent[last] = keep.map((i) => at.source[i]);
+  const text = JSON.stringify({ _judge: block, ...parsed });
+  if (text.length > maxTotal) return { reason: "cap" };
+  return { text, counts: { matched: matched.length, rejected: removed, unknown: unknown.length } };
+}
+
 // --- state assembly ---
 
 /** Resolve `a.b[2].c` on parsed JSON. Own properties only; never prototype segments (isPath). */
@@ -973,18 +1080,29 @@ export function resolveRows(
   parsed: unknown,
   policy: Pick<JudgePolicy, "rows" | "columns" | "bulk">,
 ): Record<string, unknown>[] | undefined {
+  return resolveRowsAt(parsed, policy)?.rows;
+}
+
+/** The row list AND where it came from: the path that resolved (the first non-empty array; the
+ * paths are alternatives), the original elements in order, and the normalized rows, same length.
+ * Filtering edits `source` at `path` and nothing else. */
+export function resolveRowsAt(
+  parsed: unknown,
+  policy: Pick<JudgePolicy, "rows" | "columns" | "bulk">,
+): { path: string; source: unknown[]; rows: Record<string, unknown>[]; bulk: boolean } | undefined {
   const bulk = policy.bulk !== undefined && !!getPath(parsed, policy.bulk);
   for (const path of policy.rows) {
     const found = getPath(parsed, path);
     if (!Array.isArray(found) || !found.length) continue;
     const arr = bulk ? found.map(unwrapMatches) : found;
-    if (arr.every(isObj)) return arr as Record<string, unknown>[];
+    if (arr.every(isObj))
+      return { path, source: found, rows: arr as Record<string, unknown>[], bulk };
     if (!arr.every((r) => Array.isArray(r) || isEmptyObj(r))) return undefined;
     const cols = getPath(parsed, policy.columns ?? `${path}_columns`);
     if (!Array.isArray(cols) || !cols.length || !cols.every((c) => typeof c === "string"))
       return undefined;
     const names = cols as string[];
-    return arr.map((r) => {
+    const rows = arr.map((r) => {
       const o: Record<string, unknown> = {};
       if (Array.isArray(r))
         names.forEach((n, i) => {
@@ -992,6 +1110,7 @@ export function resolveRows(
         });
       return o;
     });
+    return { path, source: found, rows, bulk };
   }
   return undefined;
 }
@@ -1163,6 +1282,7 @@ export function estimateOutbound(
   ask: string,
   rows: Record<string, unknown>[],
 ): number {
+  if (!Object.keys(policy.questions).length) return 0; // checks-only: nothing is sent
   let usd = 0;
   for (let i = 0; i < rows.length; i += policy.batch) {
     const req = buildRequest(policy, ask, rows.slice(i, i + policy.batch));
@@ -1239,7 +1359,7 @@ export type JudgeLaneConfig = {
 
 export type Decision = {
   policy: string;
-  mode: "shadow" | "tag";
+  mode: JudgePolicy["mode"];
   tool: string;
   call_id: string;
   rows_in: number;
@@ -1271,6 +1391,9 @@ export type Decision = {
   input_tokens: number;
   latency_ms: number;
   model: string;
+  /** The one clock of this judgment: derive and checks read it at request time and at verdict
+   * time, so a tenure computed for the judge is the tenure the classifier sees. */
+  now: number;
 };
 
 export type CallAttrs = Record<string, unknown>;
@@ -1394,8 +1517,8 @@ export class JudgeLane {
       input_tokens: 0,
       latency_ms: 0,
       model: this.cfg.provider.model,
+      now: this.now(),
     };
-    if (this.now() < this.cooldownUntil) return { ...d, skipped: "cooldown" };
     const ask = resolveThreadAsk(policy.ask, input.runInput, input.priorInputs ?? []);
     if (ask === undefined) return { ...d, skipped: "no_ask" };
     let rows = input.rows;
@@ -1427,12 +1550,24 @@ export class JudgeLane {
     const key = policy.threshold
       ? Object.keys(policy.threshold)[0]
       : Object.keys(policy.questions)[0];
+    // A row the judge could not score is still decided by the checks when there are any: the
+    // checks never depend on the provider. Without checks it abstains.
+    const settle = (indices: readonly number[], why?: Decision["skipped"]) => {
+      for (const i of indices) {
+        if (policy.checks) {
+          d.rows_judged++;
+          d.row_scores.push([i, {}]);
+        } else d.rows_abstained++;
+      }
+      if (why) d.skipped = d.skipped ?? why;
+    };
     // Nothing to ask: the checks carry the verdict, every live row is decided in code.
     if (!Object.keys(policy.questions).length) {
-      for (const i of live) {
-        d.rows_judged++;
-        d.row_scores.push([i, {}]);
-      }
+      settle(live);
+      return d;
+    }
+    if (this.now() < this.cooldownUntil) {
+      settle(live, "cooldown");
       return d;
     }
     const deadline = this.now() + (input.deadlineMs ?? RESULT_DEADLINE_MS);
@@ -1454,10 +1589,6 @@ export class JudgeLane {
         : this.now() < this.cooldownUntil
           ? "cooldown"
           : undefined;
-    const abstain = (n: number, why: Decision["skipped"]) => {
-      d.rows_abstained += n;
-      d.skipped = d.skipped ?? why;
-    };
     const worker = async () => {
       while (next < batches.length) {
         const idx = batches[next++] ?? [];
@@ -1466,33 +1597,33 @@ export class JudgeLane {
         // deadline, or once the lane cooled down, is not a licence to send.
         const before = halted();
         if (before) {
-          abstain(slice.length, before);
+          settle(idx, before);
           continue;
         }
         if (!(await this.acquire(deadline, ac.signal))) {
-          abstain(slice.length, "deadline");
+          settle(idx, "deadline");
           continue;
         }
         let r: JudgeResult | undefined;
         let req: JudgeBatch = { ask: "", rows: [], questions: {} };
         try {
           const after = halted();
-          if (after) abstain(slice.length, after);
+          if (after) settle(idx, after);
           else {
             // Projection or the client can throw on a pathological row (a stringify past the
             // stack, a broken fetch implementation); that batch abstains, the loop goes on.
-            req = buildRequest(policy, ask, slice, this.now());
+            req = buildRequest(policy, ask, slice, d.now);
             r = await this.cfg.provider.client(req, ac.signal);
           }
         } catch {
-          abstain(slice.length, "shape");
+          settle(idx, "shape");
         } finally {
           this.release();
         }
         if (!r) continue;
         d.calls++;
         if (!r.ok) {
-          d.rows_abstained += slice.length;
+          settle(idx);
           // Our own cancellation (deadline or the run's signal) is not an endpoint failure and
           // must not cool the lane down for every other run.
           const ours = r.class === "timeout" && ac.signal.aborted;
@@ -1547,12 +1678,12 @@ export class JudgeLane {
             const p = r.scores[qid(qn, j)];
             if (p !== undefined) scores[qn] = p;
           }
+          const at = idx[j] ?? 0;
           if (!Object.keys(scores).length) {
-            d.rows_abstained++;
+            settle([at]);
             continue;
           }
           d.rows_judged++;
-          const at = idx[j] ?? 0;
           const first = scores[key ?? ""];
           if (first !== undefined) d.scores.push([at, round3(first)]);
           d.row_scores.push([at, scores]);
@@ -1575,7 +1706,10 @@ export class JudgeLane {
       // are still accounted for rather than vanishing from the counts.
       if (settled.some((w) => w.status === "rejected")) {
         const seen = d.rows_judged + d.rows_abstained;
-        if (seen < judged.length) abstain(judged.length - seen, "shape");
+        if (seen < judged.length) {
+          d.rows_abstained += judged.length - seen;
+          d.skipped = d.skipped ?? "shape";
+        }
       }
     } finally {
       clearTimeout(timer);

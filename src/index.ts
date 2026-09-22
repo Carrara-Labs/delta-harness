@@ -124,7 +124,7 @@ function buildDeps(cfg: Config, dbPath: string): Deps {
   const judge =
     judgeProvider && (cfg.judgePolicies.length || cfg.judgeTool)
       ? new JudgeLane({ policies: cfg.judgePolicies, provider: judgeProvider })
-      : cfg.judgePolicies.length
+      : cfg.judgePolicies.length || cfg.judgeTool
         ? new JudgeLane({ policies: cfg.judgePolicies, provider: noneProvider() })
         : undefined;
   return {
