@@ -524,7 +524,8 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
     const inCap = rows.slice(0, policy.max_rows);
     // The same rule as execution: a row with no resolvable field abstains unsent.
     const judged = liveRows(policy, inCap).map((i) => inCap[i] as Record<string, unknown>);
-    const chars = outboundChars(policy, ask ?? "", judged);
+    const sends = !checksOnly && !noAsk;
+    const chars = sends ? outboundChars(policy, ask ?? "", judged) : 0;
     out.rows = {
       resolved: rows.length,
       would_judge: judged.length,
@@ -535,7 +536,9 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
     out.requests = checksOnly || noAsk ? 0 : Math.ceil(judged.length / policy.batch);
     out.outbound = {
       chars,
-      reserve_usd: Number(estimateOutbound(provider, policy, ask ?? "", judged).toFixed(6)),
+      reserve_usd: sends
+        ? Number(estimateOutbound(provider, policy, ask ?? "", judged).toFixed(6))
+        : 0,
       ...(chatModel ? {} : { price_per_mtok: price }),
     };
     out.threshold = policy.threshold ?? "none (shadow counts nothing)";
@@ -549,7 +552,7 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
       out.first_request = buildRequest(policy, ask ?? "", judged.slice(0, policy.batch));
     if (policy.derive || policy.checks) {
       const { deriveRow, runChecks } = await import("./judge-checks");
-      out.checks = judged.slice(0, policy.batch).map((r) => {
+      out.checks = judged.map((r) => {
         const derived = deriveRow(r, policy.derive ?? {}, Date.now());
         return {
           ...(policy.derive ? { derived } : {}),
