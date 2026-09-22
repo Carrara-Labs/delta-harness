@@ -1045,6 +1045,23 @@ export function outboundChars(
   return chars;
 }
 
+/** What the requests for these rows would cost: every batch as it would be built, each priced by
+ * the provider on its own size and question count (a reply grows with rows × questions). */
+export function estimateOutbound(
+  provider: Pick<JudgeProvider, "estimateUsd">,
+  policy: JudgePolicy,
+  ask: string,
+  rows: Record<string, unknown>[],
+): number {
+  let usd = 0;
+  for (let i = 0; i < rows.length; i += policy.batch) {
+    const req = buildRequest(policy, ask, rows.slice(i, i + policy.batch));
+    const v = provider.estimateUsd(JSON.stringify(req).length, Object.keys(req.questions).length);
+    if (Number.isFinite(v) && v > 0) usd += v;
+  }
+  return usd;
+}
+
 /** A policy with `kind` judges a result only when the declared kind is exactly the expected one;
  * a missing or foreign declaration is a skip. Shared by the lane, the reserve estimate and the
  * CLI so all three agree before anything is sized or sent. */
@@ -1164,10 +1181,9 @@ export class JudgeLane {
   get provider(): JudgeProvider["kind"] {
     return this.cfg.provider.kind;
   }
-  /** What a request of this many outbound chars may cost, for the reservation. */
-  estimateUsd(chars: number, questions: number): number {
-    const v = this.cfg.provider.estimateUsd(chars, questions);
-    return Number.isFinite(v) && v > 0 ? v : 0;
+  /** What judging these rows under this policy may cost, for the reservation. */
+  estimate(policy: JudgePolicy, ask: string, rows: Record<string, unknown>[]): number {
+    return estimateOutbound(this.cfg.provider, policy, ask, rows);
   }
   constructor(cfg: JudgeLaneConfig) {
     this.cfg = cfg;
@@ -1362,16 +1378,17 @@ export class JudgeLane {
           // must not cool the lane down for every other run.
           const ours = r.class === "timeout" && ac.signal.aborted;
           if (ours) d.skipped = d.skipped ?? "deadline";
-          else {
-            if (++this.failures >= COOLDOWN_AFTER) this.cooldownUntil = this.now() + COOLDOWN_MS;
-            // Dispatched and failed after the fact: the provider may have billed the input.
-            // Charge a conservative estimate so an outage cannot become free judging.
-            if (r.class === "timeout" || r.class === "transient")
-              d.charged_usd += this.estimateUsd(
+          else if (++this.failures >= COOLDOWN_AFTER) this.cooldownUntil = this.now() + COOLDOWN_MS;
+          // Dispatched and not answered, whoever cut it (the endpoint, or our own deadline): the
+          // provider may have billed the input. Charge the estimate so nothing judges for free.
+          if (r.class === "timeout" || r.class === "transient")
+            d.charged_usd += Math.max(
+              0,
+              this.cfg.provider.estimateUsd(
                 JSON.stringify(req).length,
                 Object.keys(req.questions).length,
-              );
-          }
+              ) || 0,
+            );
           emit({
             policy: policy.name,
             mode: policy.mode,
@@ -1401,7 +1418,7 @@ export class JudgeLane {
           input_tokens: r.inputTokens,
           cost_usd: cost,
           model: r.model,
-          model_matched: r.modelMatched,
+          ...(r.modelMatched !== undefined ? { model_matched: r.modelMatched } : {}),
         });
         for (let j = 0; j < slice.length; j++) {
           const scores: Record<string, number> = {};

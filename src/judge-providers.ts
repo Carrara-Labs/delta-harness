@@ -2,7 +2,7 @@
 // per question id out) and never a wire. Two providers: TypeSafe's System One classifier and any
 // chat model reached through the harness's own provider cascade.
 import type { JudgeQuestion } from "./judge";
-import { priceUsd } from "./pricing";
+import { hasPrice, priceUsd } from "./pricing";
 import {
   type ChatRequest,
   chatVia,
@@ -27,8 +27,9 @@ export type JudgeResult =
       inputTokens: number;
       costUsd: number;
       model: string;
-      /** The response named the configured model. False = an alias moved or an echo. */
-      modelMatched: boolean;
+      /** The response named the configured model (false = an alias moved or an echo). Only a
+       * provider whose wire reports the answering model can say. */
+      modelMatched?: boolean;
       latencyMs: number;
     }
   | {
@@ -200,8 +201,13 @@ export const CHAT_JUDGE_SYSTEM =
 
 /** Elicited scores: what the model SAYS its confidence is, not a token probability. Measured per
  * model before a threshold is trusted (docs/cookbook-judge.md). Malformed output abstains the
- * batch and still costs what the provider billed. */
+ * batch and still costs what the provider billed. A model the price table does not know cannot
+ * be reserved for, so it is refused here rather than judged for free. */
 export function chatProvider(cfg: ChatJudgeConfig): JudgeProvider {
+  if (!hasPrice(cfg.model))
+    throw new Error(
+      `judge: no price for model "${cfg.model}"; add it to DELTA_MODEL_PRICES or pick a priced model`,
+    );
   const call = cfg.chat ?? chatVia;
   const client: JudgeClient = (batch, signal) =>
     timed(cfg.timeoutMs, signal, async (ac) => {
@@ -230,8 +236,7 @@ export function chatProvider(cfg: ChatJudgeConfig): JudgeProvider {
         scores,
         inputTokens: res.usage.input,
         costUsd: res.usage.costUsd,
-        model: cfg.model,
-        modelMatched: res.model === cfg.model,
+        model: cfg.model, // the wire echoes the requested slug, so no match flag is claimed
         latencyMs: Math.round(performance.now() - t0),
       };
     });
@@ -248,14 +253,16 @@ export function chatProvider(cfg: ChatJudgeConfig): JudgeProvider {
   };
 }
 
-/** The first JSON object in the reply; only requested ids with a finite number in [0,1] count. */
+/** The whole reply must be one JSON object (a ``` fence around it is tolerated, prose is not);
+ * only requested ids with a finite number in [0,1] count. */
 export function parseScores(text: string, ids: readonly string[]): Record<string, number> {
-  const open = text.indexOf("{");
-  const close = text.lastIndexOf("}");
-  if (open < 0 || close <= open) return {};
+  const bare = text
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/, "");
   let body: unknown;
   try {
-    body = JSON.parse(text.slice(open, close + 1));
+    body = JSON.parse(bare);
   } catch {
     return {};
   }

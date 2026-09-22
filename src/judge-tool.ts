@@ -26,7 +26,6 @@ import {
   type JudgeToolRails,
   keyCollisions,
   namedFields,
-  outboundChars,
   parseQuestions,
   projectRow,
   resolveRows,
@@ -494,7 +493,7 @@ export async function runJudgeTool(
   };
   // Reserve before dispatch, sized from the exact requests that would go out: all of it, or none.
   const nq = Object.keys(args.questions).length;
-  const estimate = env.lane.estimateUsd(outboundChars(policy, args.ask, rows), nq);
+  const estimate = env.lane.estimate(policy, args.ask, rows);
   const granted = env.rail.reserve(estimate);
   if (granted < estimate)
     return `[tool error] judge: this run's judge budget ($${env.rails.budget.max_cost_per_run_usd}) cannot cover this call (about $${estimate.toFixed(4)}); judge fewer rows or fewer questions`;

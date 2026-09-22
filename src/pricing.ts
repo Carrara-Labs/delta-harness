@@ -191,6 +191,9 @@ export function computeCost(
 const TABLE = parsePrices(process.env.DELTA_MODEL_PRICES);
 const warned = new Set<string>();
 
+/** Whether the price table knows this model (a judge model without a price cannot be reserved). */
+export const hasPrice = (model: string): boolean => resolvePrice(model, TABLE) !== null;
+
 /** cost_usd for a turn from its token usage — the entry point the provider calls on the
  * non-OpenRouter paths. Unpriced model → 0 (graceful, same as before) + a one-time warn. */
 export function priceUsd(

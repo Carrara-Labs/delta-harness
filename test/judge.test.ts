@@ -670,9 +670,7 @@ describe("the chat provider", () => {
       timeoutMs: 1000,
       chat: (async (_: unknown, req: typeof seen) => {
         seen = req;
-        return replyRes(
-          'Sure: ```json\n{"fits__0": 0.9, "fits__1": null, "zz": 0.2, "extra": "x"}\n```',
-        );
+        return replyRes('```json\n{"fits__0": 0.9, "fits__1": null, "zz": 0.2, "extra": "x"}\n```');
       }) as never,
     });
     expect(p.kind).toBe("chat");
@@ -682,18 +680,23 @@ describe("the chat provider", () => {
       expect(r.scores).toEqual({ fits__0: 0.9 });
       expect(r.costUsd).toBe(0.001);
       expect(r.inputTokens).toBe(500);
-      expect(r.modelMatched).toBe(true);
+      expect(r.modelMatched).toBeUndefined(); // the wire echoes the requested slug: no claim
     }
     expect(seen?.messages[0]?.content).toBe(CHAT_JUDGE_SYSTEM);
     expect(JSON.parse(String(seen?.messages[1]?.content))).toEqual(batch);
     expect(seen?.maxTokens).toBe(32 + 16 * 2);
     expect(parseScores("no json here", ["a"])).toEqual({});
+    expect(parseScores('Here: {"a": 0.2}', ["a"])).toEqual({}); // prose around it is not an object
+    expect(parseScores('[{"a": 0}]', ["a"])).toEqual({}); // nor is an array
     expect(parseScores('{"a": 1.5, "b": "0.4", "c": 0}', ["a", "b", "c"])).toEqual({ c: 0 });
     expect(p.estimateUsd(3000, 2)).toBeGreaterThan(0); // priced through the harness table
+    expect(() => chatProvider({ model: "nobody/unpriced-9", providers: [], timeoutMs: 1 })).toThrow(
+      "no price",
+    );
   });
   test("a failed or malformed reply abstains the batch as a classified failure; the model name is the record", async () => {
     const down = chatProvider({
-      model: "m",
+      model: "anthropic/claude-haiku-4.5",
       providers: [],
       timeoutMs: 1000,
       chat: (async () => ({ ok: false, model: "m", error: "boom", status: 503 })) as never,
@@ -702,7 +705,7 @@ describe("the chat provider", () => {
     expect(d.ok).toBe(false);
     if (!d.ok) expect(d.class).toBe("transient");
     const junk = chatProvider({
-      model: "m",
+      model: "anthropic/claude-haiku-4.5",
       providers: [],
       timeoutMs: 1000,
       chat: (async () => replyRes("nope", "other")) as never,
@@ -712,8 +715,7 @@ describe("the chat provider", () => {
     if (j.ok) {
       expect(j.scores).toEqual({}); // billed, no answers: the lane abstains and still charges
       expect(j.costUsd).toBe(0.001);
-      expect(j.model).toBe("m");
-      expect(j.modelMatched).toBe(false);
+      expect(j.model).toBe("anthropic/claude-haiku-4.5");
     }
   });
 });

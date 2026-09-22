@@ -23,7 +23,6 @@ import {
   type JudgeToolRails,
   kindMatches,
   liveRows,
-  outboundChars,
   requireApplies,
   resolveRows,
   resolveThreadAsk,
@@ -1880,15 +1879,12 @@ async function execCall(
         const rows = resolveRows(parsed, judgePolicy);
         const ask = resolveThreadAsk(judgePolicy.ask, runInputOf(run), priorInputs);
         if (!rows || ask === undefined || !kindMatches(judgePolicy, parsed)) return 0; // judge() will skip shape / no_ask / kind
-        return deps.judge.estimateUsd(
-          outboundChars(
-            judgePolicy,
-            ask,
-            liveRows(judgePolicy, rows.slice(0, judgePolicy.max_rows)).map(
-              (i) => rows[i] as Record<string, unknown>,
-            ),
+        return deps.judge.estimate(
+          judgePolicy,
+          ask,
+          liveRows(judgePolicy, rows.slice(0, judgePolicy.max_rows)).map(
+            (i) => rows[i] as Record<string, unknown>,
           ),
-          Object.keys(judgePolicy.questions).length,
         );
       } catch {
         return 0;

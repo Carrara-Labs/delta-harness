@@ -402,6 +402,7 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
     kindMatches,
     liveRows,
     outboundChars,
+    estimateOutbound,
     parseJudgeFile,
     policyFor,
     resolveRows,
@@ -462,13 +463,9 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
           env.DELTA_UTILITY_MODEL ??
           "anthropic/claude-haiku-4.5")
         : undefined;
-    const estimateUsd = (chars: number, questions: number) =>
-      chatModel
-        ? chatProvider({ model: chatModel, providers: [], timeoutMs: 0 }).estimateUsd(
-            chars,
-            questions,
-          )
-        : (chars / 3) * (price / 1e6);
+    const provider = chatModel
+      ? chatProvider({ model: chatModel, providers: [], timeoutMs: 0 })
+      : { estimateUsd: (chars: number) => (chars / 3) * (price / 1e6) };
     const out: Record<string, unknown> = {
       safe_mode: safeMode ? "ON (DELTA_SAFE_MODE=1: the lane would not exist)" : "off",
       provider: chatModel ? `chat (${chatModel}, the operator's own providers)` : "typesafe",
@@ -509,9 +506,7 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
       return 0;
     }
     if (!ask || !rows) {
-      out.rows = rows
-        ? rows.length
-        : "ABSTAIN (skipped: no rows at " + policy.rows.join(" | ") + ")";
+      out.rows = rows ? rows.length : `ABSTAIN (skipped: no rows at ${policy.rows.join(" | ")})`;
       print(out);
       return 0;
     }
@@ -530,7 +525,7 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
     out.requests = Math.ceil(judged.length / policy.batch);
     out.outbound = {
       chars,
-      reserve_usd: Number(estimateUsd(chars, Object.keys(policy.questions).length).toFixed(6)),
+      reserve_usd: Number(estimateOutbound(provider, policy, ask, judged).toFixed(6)),
       ...(chatModel ? {} : { price_per_mtok: price }),
     };
     out.threshold = policy.threshold ?? "none (shadow counts nothing)";
