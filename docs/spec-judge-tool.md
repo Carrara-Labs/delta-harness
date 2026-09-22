@@ -246,3 +246,12 @@ Choice and Score questions (they need the confidence-versus-selection split code
 a judge over social posts or documents (needs a text source shape, comes with the Fiber posts
 work); `duplicate-of` (needs a pair contract); tenure and year arithmetic (code, via the
 seam's screens); the bounded sweep loop (slice 3, unchanged from the slice 1 spec).
+
+## 2026-09-22 additions (see spec-judge-generic.md)
+
+Providers are pluggable (`provider: {kind: typesafe | chat}` in judge.json, plus a no-model lane
+for checks-only policies); `mode: "filter"` removes rejected rows and keeps the untouched result in
+an engine-owned file; `derive` and `checks` compute values and decide rules in code beside the
+questions; verdicts are three-state per gate with an optional `reject` cutoff; recipes, the tool
+and the required-fetch parameter all carry `derive`, `checks` and `reject`. The cookbook
+(`docs/cookbook-judge.md`) is the operator's entry point.

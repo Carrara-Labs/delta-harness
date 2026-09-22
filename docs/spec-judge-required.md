@@ -144,3 +144,12 @@ the default named, and tags the result with the per-call policy (combine honoure
 clamped to the tool rails, the tool deadline). The journal keeps the agent's intent; the tool
 receives the stripped call; a refused call is not judged. `recipe_adapted` means the
 judgment differs from the recipe. Research children never see the amendment.
+
+## 2026-09-22 additions (see spec-judge-generic.md)
+
+Providers are pluggable (`provider: {kind: typesafe | chat}` in judge.json, plus a no-model lane
+for checks-only policies); `mode: "filter"` removes rejected rows and keeps the untouched result in
+an engine-owned file; `derive` and `checks` compute values and decide rules in code beside the
+questions; verdicts are three-state per gate with an optional `reject` cutoff; recipes, the tool
+and the required-fetch parameter all carry `derive`, `checks` and `reject`. The cookbook
+(`docs/cookbook-judge.md`) is the operator's entry point.

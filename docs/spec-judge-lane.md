@@ -249,3 +249,12 @@ yield asks the model to replan; it never declares the user's task complete (E4: 
 completeness ask the per-page yield is flat, so only a cap stops a sweep). Credits are enforced
 by the seam before each billable call. Designed after slice 2 has shadow data and after the
 seam exposes cursors uniformly.
+
+## 2026-09-22 additions (see spec-judge-generic.md)
+
+Providers are pluggable (`provider: {kind: typesafe | chat}` in judge.json, plus a no-model lane
+for checks-only policies); `mode: "filter"` removes rejected rows and keeps the untouched result in
+an engine-owned file; `derive` and `checks` compute values and decide rules in code beside the
+questions; verdicts are three-state per gate with an optional `reject` cutoff; recipes, the tool
+and the required-fetch parameter all carry `derive`, `checks` and `reject`. The cookbook
+(`docs/cookbook-judge.md`) is the operator's entry point.
