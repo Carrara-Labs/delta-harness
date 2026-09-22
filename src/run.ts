@@ -2003,11 +2003,17 @@ async function execCall(
           );
         }
         const th = perCall.threshold;
+        const rj = perCall.reject ?? th;
         judgePolicy = {
           ...basePolicy,
           row_fields: perCall.judge_fields,
           questions: perCall.questions,
           threshold: Object.fromEntries(Object.keys(perCall.questions).map((q) => [q, th])),
+          ...(perCall.reject !== undefined
+            ? { reject: Object.fromEntries(Object.keys(perCall.questions).map((q) => [q, rj])) }
+            : {}),
+          ...(perCall.derive ? { derive: perCall.derive } : {}),
+          ...(perCall.checks ? { checks: perCall.checks } : {}),
           ...(perCall.combine ? { combine: perCall.combine } : {}),
           // The tool rails bound a required judgment like any agent judgment.
           max_rows: Math.min(basePolicy.max_rows, deps.judgeTool.budget.max_rows_per_call),

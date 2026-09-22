@@ -24,7 +24,7 @@ import { Events } from "./events";
 import { Exporter } from "./exporter";
 import { sweepTrash } from "./files";
 import { JudgeLane, withRequiredJudge } from "./judge";
-import { chatProvider, typesafeProvider } from "./judge-providers";
+import { chatProvider, noneProvider, typesafeProvider } from "./judge-providers";
 import { fsRecipeStore } from "./judge-recipes";
 import { validateRequiredDefaults } from "./judge-tool";
 import { acquireLease, releaseLease, renewLease } from "./lease";
@@ -114,10 +114,19 @@ function buildDeps(cfg: Config, dbPath: string): Deps {
           timeoutMs: cfg.judge.timeoutMs,
         })
       : typesafeProvider(cfg.judge);
+  // Checks-only policies decide in code and need no provider; a question does.
+  const asking = cfg.judgePolicies.filter((p) => Object.keys(p.questions).length);
+  if (!judgeProvider && (asking.length || cfg.judgeTool))
+    for (const p of asking)
+      console.warn(
+        `[config] judge.json policy "${p.name}" asks questions but no judge provider is configured (DELTA_JUDGE_KEY + DELTA_JUDGE_EGRESS=1, or provider: {kind: "chat"}): its questions will abstain`,
+      );
   const judge =
     judgeProvider && (cfg.judgePolicies.length || cfg.judgeTool)
       ? new JudgeLane({ policies: cfg.judgePolicies, provider: judgeProvider })
-      : undefined;
+      : cfg.judgePolicies.length
+        ? new JudgeLane({ policies: cfg.judgePolicies, provider: noneProvider() })
+        : undefined;
   return {
     db,
     events: new Events(db, cfg.agentId ? { agentId: cfg.agentId } : {}),

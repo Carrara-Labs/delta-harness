@@ -20,6 +20,15 @@
 //  · What leaves the box is the projected rows and the ask, scrubbed leaf by leaf, and only to
 //    a provider the operator configured (a third-party classifier needs DELTA_JUDGE_EGRESS=1).
 
+import {
+  type Checks,
+  type Derive,
+  deriveRow,
+  parseChecks,
+  parseDerive,
+  refsOf,
+  runChecks,
+} from "./judge-checks";
 import type { JudgeBatch, JudgeProvider, JudgeResult } from "./judge-providers";
 import { scrubText } from "./scrub";
 import type { ToolDef } from "./tools";
@@ -95,7 +104,17 @@ export type JudgePolicy = {
    * how (the recipe's or the caller's `combine`); absent = every thresholded question, `all`. */
   combine?: { all?: string[]; any?: string[] };
   ask: JudgeAsk;
+  /** May be empty when `checks` carry the whole verdict: then no judge is called. */
   questions: Record<string, JudgeQuestion>;
+  /** Values computed from the FULL row before projection (judge-checks.ts): the judge sees them
+   * as fields, questions may name them, checks read them. */
+  derive?: Derive;
+  /** Boolean rules over source and derived values: each gates the verdict like a question, with
+   * no judge call. */
+  checks?: Checks;
+  /** Per question: below this a score is a decided no; between it and `threshold` the question
+   * is unknown. Default = the threshold (binary). */
+  reject?: Record<string, number>;
   /** `shadow`: score and record, the result untouched. `tag`: the same judgment, and its verdict
    * is spliced into the result's head before the model reads it (rows untouched, indices only). */
   mode: "shadow" | "tag";
@@ -178,6 +197,9 @@ const POLICY_KEYS: ReadonlySet<string> = new Set([
   "bulk",
   "kind",
   "require",
+  "derive",
+  "checks",
+  "reject",
   "row_fields",
   "ask",
   "questions",
@@ -401,6 +423,35 @@ function parseToolRails(v: unknown): JudgeToolRails {
   };
 }
 
+/** The rules a definition must meet wherever it is written (judge.json, a recipe, a tool call):
+ * question and check ids share one namespace; a derived name may not shadow a projected field;
+ * every field a derive or check reads is one the judge may read; a question may name derived
+ * values. Throws with the offender named. */
+export function checkDefinition(
+  fields: readonly string[],
+  questions: Record<string, JudgeQuestion>,
+  derive: Derive | undefined,
+  checks: Checks | undefined,
+  at: (m: string) => Error = (m) => new Error(m),
+): void {
+  const keys = new Set(fields.map(safeKey));
+  for (const name of Object.keys(derive ?? {}))
+    if (keys.has(name)) throw at(`derive "${name}" collides with a projected field`);
+  for (const id of Object.keys(checks ?? {}))
+    if (Object.hasOwn(questions, id)) throw at(`check "${id}" is also a question id`);
+  const outside = refsOf(derive, checks).filter((f) => !fields.includes(f));
+  if (outside.length)
+    throw at(`derive/checks read ${outside.join(", ")}, not in the judged fields; add the field`);
+  const derived = new Set(Object.keys(derive ?? {}));
+  for (const [qn, q] of Object.entries(questions)) {
+    const bad = namedFields(q).filter((f) => !fields.includes(f) && !derived.has(f));
+    if (bad.length)
+      throw at(
+        `question "${qn}" names ${bad.map((f) => `row.${f}`).join(", ")} which is not a judged or derived field; add the field or drop the reference`,
+      );
+  }
+}
+
 /** Validate a question map written by the AGENT (the tool), with the same rules as the file. */
 export function parseQuestions(v: unknown, max: number): Record<string, JudgeQuestion> {
   const at = (msg: string) => new Error(msg);
@@ -478,9 +529,13 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     const coll = keyCollisions(v.row_fields as string[]);
     if (coll.length) throw at(`row_fields collide after flattening: ${coll.join(", ")}`);
   }
-  const ask = parseAsk(v.ask, at);
-  if (!isObj(v.questions) || !Object.keys(v.questions).length)
-    throw at("questions must be a non-empty object");
+  const derive = v.derive === undefined ? undefined : parseDerive(v.derive, at);
+  const checks = v.checks === undefined ? undefined : parseChecks(v.checks, at);
+  if (!isObj(v.questions) || (!Object.keys(v.questions).length && !checks))
+    throw at("questions must be a non-empty object (or checks must carry the verdict)");
+  // A checks-only policy asks the judge nothing, so it needs no ask.
+  const ask =
+    v.ask === undefined && !Object.keys(v.questions).length ? { literal: "" } : parseAsk(v.ask, at);
   const questions: Record<string, JudgeQuestion> = {};
   for (const [qn, q] of Object.entries(v.questions)) {
     if (!isIdent(qn)) throw at(`question "${qn}" must be an identifier`);
@@ -506,6 +561,7 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
       ...(q.criteria ? { criteria: q.criteria as JudgeQuestion["criteria"] } : {}),
     };
   }
+  checkDefinition(v.row_fields as string[], questions, derive, checks, at);
   if (v.mode !== undefined && v.mode !== "shadow" && v.mode !== "tag")
     throw at("mode must be shadow or tag");
   let threshold: Record<string, number> | undefined;
@@ -520,14 +576,26 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     }
     if (!Object.keys(threshold).length) threshold = undefined; // {} means "none", never "all"
   }
+  let reject: Record<string, number> | undefined;
+  if (v.reject !== undefined) {
+    if (!isObj(v.reject)) throw at("reject must be an object");
+    reject = {};
+    for (const [k, r] of Object.entries(v.reject)) {
+      const t = threshold?.[k];
+      if (t === undefined) throw at(`reject names "${k}", which has no threshold`);
+      if (typeof r !== "number" || !(r > 0 && r <= t))
+        throw at(`reject.${k} must be a number in (0, threshold.${k}]`);
+      reject[k] = r;
+    }
+  }
   const batch = v.batch ?? JUDGE_DEFAULTS.batch;
   if (!Number.isInteger(batch) || (batch as number) < 1 || (batch as number) > BATCH_MAX)
     throw at(`batch must be an integer 1..${BATCH_MAX}`);
   const maxRows = v.max_rows ?? JUDGE_DEFAULTS.max_rows;
   if (!Number.isInteger(maxRows) || (maxRows as number) < 1 || (maxRows as number) > ROWS_MAX)
     throw at(`max_rows must be an integer 1..${ROWS_MAX}`);
-  if (v.mode === "tag" && !threshold)
-    throw at("mode tag needs a threshold (what counts as a match)");
+  if (v.mode === "tag" && !threshold && !checks)
+    throw at("mode tag needs a threshold or checks (what counts as a match)");
   let require: RequireRule | undefined;
   if (v.require !== undefined) {
     const r = v.require;
@@ -578,6 +646,9 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     row_fields: v.row_fields as string[],
     ask,
     questions,
+    ...(derive ? { derive } : {}),
+    ...(checks ? { checks } : {}),
+    ...(reject ? { reject } : {}),
     mode: (v.mode ?? "shadow") as "shadow" | "tag",
     ...(threshold ? { threshold } : {}),
     batch: batch as number,
@@ -730,34 +801,58 @@ export type Verdict = { verdict: "match" | "reject" | "unknown"; missing: string
  * `all` matches when every gated question is yes and none is undecided, rejects on any decided
  * no; `any` matches on one yes, rejects only when every gated question is a decided no.
  * Undecided = unknown, never a no. */
+export type VerdictDef = Pick<JudgePolicy, "row_fields" | "questions" | "derive" | "checks">;
+
 export function classifyRow(
   row: Record<string, unknown>,
   scores: Record<string, number>,
-  judgeFields: readonly string[],
-  questions: Record<string, JudgeQuestion>,
+  def: VerdictDef,
   gate: readonly string[],
   mode: "all" | "any",
   thresholdOf: (q: string) => number,
+  rejectOf: (q: string) => number = thresholdOf,
+  now = Date.now(),
 ): Verdict {
-  const proj = projectRow(row, judgeFields);
-  const incomplete = incompleteFields(proj, [...judgeFields]);
+  const judgeFields = def.row_fields;
+  const proj = projectRow(row, judgeFields, def.derive, now);
+  const derivedNames = Object.keys(def.derive ?? {});
+  const incomplete = incompleteFields(proj, [...judgeFields, ...derivedNames]);
   const carried = judgeFields.filter((f) => presentIn(proj, f));
   const lost = judgeFields.filter((f) => lostIn(proj, f));
+  const isCheck = (q: string) => !!def.checks && Object.hasOwn(def.checks, q);
+  const checks = def.checks
+    ? runChecks(row, deriveRow(row, def.derive ?? {}, now), def.checks)
+    : {};
   const deps = (q: string) => {
-    const named = namedFields(questions[q] as JudgeQuestion);
+    const named = namedFields(def.questions[q] as JudgeQuestion);
     if (named.length) return named;
     return carried.length === 0 ? [...judgeFields] : lost;
   };
-  const present = gate.filter((q) => deps(q).every((f) => !incomplete.includes(f)));
-  const undecided = gate.filter((q) => !present.includes(q));
-  const yes = (q: string) => (scores[q] ?? 0) >= thresholdOf(q);
+  // Every gate resolves to pass | fail | unknown before combining: a check on its own terms; a
+  // question is unknown when its evidence is incomplete, when the judge gave no score for it, or
+  // when the score sits between the reject cutoff and the threshold.
+  const state = (q: string): "pass" | "fail" | "unknown" => {
+    if (isCheck(q)) return checks[q] ?? "unknown";
+    if (deps(q).some((f) => incomplete.includes(f))) return "unknown";
+    const s = scores[q];
+    if (s === undefined) return "unknown";
+    return s >= thresholdOf(q) ? "pass" : s < rejectOf(q) ? "fail" : "unknown";
+  };
+  const states = gate.map(state);
   let verdict: Verdict["verdict"];
   if (mode === "all")
-    verdict = present.some((q) => !yes(q)) ? "reject" : undecided.length ? "unknown" : "match";
-  else verdict = present.some(yes) ? "match" : undecided.length ? "unknown" : "reject";
+    verdict = states.includes("fail") ? "reject" : states.includes("unknown") ? "unknown" : "match";
+  else
+    verdict = states.includes("pass") ? "match" : states.includes("unknown") ? "unknown" : "reject";
   const missing =
     verdict === "unknown"
-      ? [...new Set(undecided.flatMap((q) => deps(q).filter((f) => incomplete.includes(f))))]
+      ? [
+          ...new Set(
+            gate
+              .filter((q, i) => states[i] === "unknown" && !isCheck(q))
+              .flatMap((q) => deps(q).filter((f) => incomplete.includes(f))),
+          ),
+        ]
       : [];
   return { verdict, missing };
 }
@@ -776,7 +871,8 @@ export function tagResult(
   maxChars = TAG_BLOCK_MAX,
   maxTotal = Number.POSITIVE_INFINITY,
 ): TagOutcome {
-  if (d.rows_judged === 0 || d.rows_in === 0 || !policy.threshold) return { reason: "nothing" };
+  if (d.rows_judged === 0 || d.rows_in === 0 || (!policy.threshold && !policy.checks))
+    return { reason: "nothing" };
   const open = result.indexOf("{");
   if (open < 0 || result.slice(0, open).trim() !== "" || !result.trimEnd().endsWith("}"))
     return { reason: "shape" };
@@ -791,10 +887,11 @@ export function tagResult(
   if (Object.hasOwn(parsed, "_judge")) return { reason: "shape" };
   // The shared verdict rule on full-precision scores: the thresholded questions gate the row
   // under `all`, evidence checked per question, so a row the judge could not read is unknown.
-  const th = policy.threshold;
+  const th = policy.threshold ?? {};
   const combine = policy.combine;
   const mode: "all" | "any" = combine?.any ? "any" : "all";
-  const gate = combine?.any ?? combine?.all ?? Object.keys(th);
+  const gate = combine?.any ??
+    combine?.all ?? [...Object.keys(th), ...Object.keys(policy.checks ?? {})];
   const rows = resolveRows(parsed, policy) ?? [];
   const matched: number[] = [];
   const rejected: number[] = [];
@@ -803,7 +900,15 @@ export function tagResult(
     scored.add(i);
     const row = rows[i];
     const v = row
-      ? classifyRow(row, scores, policy.row_fields, policy.questions, gate, mode, (q) => th[q] ?? 0)
+      ? classifyRow(
+          row,
+          scores,
+          policy,
+          gate,
+          mode,
+          (q) => th[q] ?? 0,
+          (q) => policy.reject?.[q] ?? th[q] ?? 0,
+        )
       : { verdict: "unknown" as const };
     if (v.verdict === "match") matched.push(i);
     else if (v.verdict === "reject") rejected.push(i);
@@ -814,7 +919,8 @@ export function tagResult(
   const block = {
     mode: "tag",
     policy: policy.name,
-    threshold: th,
+    ...(policy.threshold ? { threshold: policy.threshold } : {}),
+    ...(policy.checks ? { checks: Object.keys(policy.checks) } : {}),
     ...(combine ? { combine } : {}),
     rows: d.rows_in,
     matched,
@@ -989,6 +1095,8 @@ export const CLIPPED_KEY = "_clipped";
 export function projectRow(
   row: Record<string, unknown>,
   fields: readonly string[],
+  derive?: Derive,
+  now = Date.now(),
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   const clipped: string[] = [];
@@ -1008,6 +1116,8 @@ export function projectRow(
     size += s;
   }
   if (clipped.length) out[CLIPPED_KEY] = clipped;
+  // Derived values are computed from the FULL row, so they hold even when the row was clipped.
+  if (derive) Object.assign(out, deriveRow(row, derive, now));
   return out;
 }
 
@@ -1092,6 +1202,7 @@ export function buildRequest(
   policy: JudgePolicy,
   ask: string,
   rows: Record<string, unknown>[],
+  now = Date.now(),
 ): JudgeBatch {
   const questions: Record<string, JudgeQuestion> = {};
   for (let j = 0; j < rows.length; j++)
@@ -1113,7 +1224,7 @@ export function buildRequest(
       };
   return {
     ask: scrubText(ask),
-    rows: rows.map((r) => projectRow(r, policy.row_fields)),
+    rows: rows.map((r) => projectRow(r, policy.row_fields, policy.derive, now)),
     questions,
   };
 }
@@ -1316,6 +1427,14 @@ export class JudgeLane {
     const key = policy.threshold
       ? Object.keys(policy.threshold)[0]
       : Object.keys(policy.questions)[0];
+    // Nothing to ask: the checks carry the verdict, every live row is decided in code.
+    if (!Object.keys(policy.questions).length) {
+      for (const i of live) {
+        d.rows_judged++;
+        d.row_scores.push([i, {}]);
+      }
+      return d;
+    }
     const deadline = this.now() + (input.deadlineMs ?? RESULT_DEADLINE_MS);
     const batches: number[][] = [];
     for (let i = 0; i < live.length; i += policy.batch)
@@ -1362,7 +1481,7 @@ export class JudgeLane {
           else {
             // Projection or the client can throw on a pathological row (a stringify past the
             // stack, a broken fetch implementation); that batch abstains, the loop goes on.
-            req = buildRequest(policy, ask, slice);
+            req = buildRequest(policy, ask, slice, this.now());
             r = await this.cfg.provider.client(req, ac.signal);
           }
         } catch {
@@ -1421,26 +1540,27 @@ export class JudgeLane {
           ...(r.modelMatched !== undefined ? { model_matched: r.modelMatched } : {}),
         });
         for (let j = 0; j < slice.length; j++) {
+          // A question the provider left unanswered stays unknown for this row; the answered
+          // ones still count (the classifier decides per question, never from a missing score).
           const scores: Record<string, number> = {};
-          let complete = true;
           for (const qn of Object.keys(policy.questions)) {
             const p = r.scores[qid(qn, j)];
-            if (p === undefined) {
-              complete = false;
-              break;
-            }
-            scores[qn] = p;
+            if (p !== undefined) scores[qn] = p;
           }
-          if (!complete) {
+          if (!Object.keys(scores).length) {
             d.rows_abstained++;
             continue;
           }
           d.rows_judged++;
           const at = idx[j] ?? 0;
-          d.scores.push([at, round3(scores[key ?? ""] ?? 0)]);
+          const first = scores[key ?? ""];
+          if (first !== undefined) d.scores.push([at, round3(first)]);
           d.row_scores.push([at, scores]);
           const th = policy.threshold;
-          if (th && Object.keys(th).every((k) => (scores[k] ?? 1) < (th[k] ?? 0)))
+          if (
+            th &&
+            Object.keys(th).every((k) => scores[k] !== undefined && (scores[k] ?? 1) < (th[k] ?? 0))
+          )
             d.rows_would_filter++;
         }
       }

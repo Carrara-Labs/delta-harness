@@ -18,6 +18,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import type { JudgeQuestion, JudgeToolRails } from "./judge";
+import { type Checks, type Derive, parseChecks, parseDerive } from "./judge-checks";
 
 export const RECIPE_DIR = "skills/judge";
 export const RECIPE_NAME = /^[a-z0-9][a-z0-9-]{1,48}$/;
@@ -27,6 +28,10 @@ export const RECIPE_LIST_MAX = 50;
 
 /** What a recipe pins: exactly the judgment, nothing about the source or the ask. */
 export type RecipeDefinition = {
+  derive?: Derive;
+  checks?: Checks;
+  /** Below this a score is a decided no (default = threshold). */
+  reject?: number;
   judge_fields: string[];
   return_fields?: string[];
   questions: Record<string, JudgeQuestion>;
@@ -39,6 +44,9 @@ export const DEFINITION_KEYS: ReadonlySet<string> = new Set([
   "judge_fields",
   "return_fields",
   "questions",
+  "derive",
+  "checks",
+  "reject",
   "combine",
   "threshold",
   "return",
@@ -124,6 +132,9 @@ export function normalize(def: RecipeDefinition): RecipeDefinition {
   };
   if (def.return_fields) out.return_fields = [...def.return_fields];
   if (def.combine) out.combine = { ...def.combine };
+  if (def.derive) out.derive = structuredClone(def.derive);
+  if (def.checks) out.checks = structuredClone(def.checks);
+  if (def.reject !== undefined) out.reject = def.reject;
   return out;
 }
 
@@ -154,7 +165,9 @@ export function parseRecipeFile(raw: string, expectName: string): RecipeFile {
     throw fail("definition.judge_fields must be a non-empty string array");
   if (d.return_fields !== undefined && !strs(d.return_fields))
     throw fail("definition.return_fields must be a string array");
-  if (!isObj(d.questions) || !Object.keys(d.questions).length)
+  if (d.derive !== undefined) parseDerive(d.derive, fail);
+  if (d.checks !== undefined) parseChecks(d.checks, fail);
+  if (!isObj(d.questions) || (!Object.keys(d.questions).length && d.checks === undefined))
     throw fail("definition.questions missing");
   for (const [k, q] of Object.entries(d.questions)) {
     if (!isObj(q) || typeof q.instructions !== "string") throw fail(`question "${k}" malformed`);
@@ -164,6 +177,11 @@ export function parseRecipeFile(raw: string, expectName: string): RecipeFile {
   if (d.combine !== undefined && !isObj(d.combine)) throw fail("definition.combine malformed");
   if (typeof d.threshold !== "number" || !(d.threshold > 0 && d.threshold < 1))
     throw fail("definition.threshold must be in (0,1)");
+  if (
+    d.reject !== undefined &&
+    (typeof d.reject !== "number" || !(d.reject > 0 && d.reject <= d.threshold))
+  )
+    throw fail("definition.reject must be in (0, threshold]");
   if (d.return !== "matches" && d.return !== "scores" && d.return !== "counts")
     throw fail("definition.return malformed");
   const p = v.provenance;

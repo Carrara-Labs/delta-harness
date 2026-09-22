@@ -457,7 +457,7 @@ describe("arguments and field authorization", () => {
       "exactly one of call_id or rows",
     );
     expect(() => parseJudgeToolArgs({ ...BASE, combine: { all: ["toString"] } }, r)).toThrow(
-      "known question ids",
+      "known question or check ids",
     );
     expect(() =>
       parseJudgeToolArgs({ ...BASE, combine: { all: ["is_sdr"], any: ["is_sdr"] } }, r),
@@ -472,7 +472,7 @@ describe("arguments and field authorization", () => {
         { ...BASE, questions: { q: { instructions: "Is `row.location` in the US?" } } },
         r,
       ),
-    ).toThrow('question "q" names row.location which is not in judge_fields');
+    ).toThrow('question "q" names row.location which is not a judged or derived field');
   });
 
   test("the RESOLVED source decides the field list: omitting or misnaming `tool` cannot widen it", async () => {

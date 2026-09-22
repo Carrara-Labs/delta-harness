@@ -536,6 +536,16 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
       out.warning = "no row_field matches any row on this result: every row would abstain as empty";
     else if (absent.length) out.fields_absent = absent;
     out.first_request = buildRequest(policy, ask, judged.slice(0, policy.batch));
+    if (policy.derive || policy.checks) {
+      const { deriveRow, runChecks } = await import("./judge-checks");
+      out.checks = judged.slice(0, policy.batch).map((r) => {
+        const derived = deriveRow(r, policy.derive ?? {}, Date.now());
+        return {
+          ...(policy.derive ? { derived } : {}),
+          ...(policy.checks ? { checks: runChecks(r, derived, policy.checks) } : {}),
+        };
+      });
+    }
     print(out);
     return 0;
   } catch (e) {

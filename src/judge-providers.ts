@@ -43,7 +43,7 @@ export type JudgeResult =
 export type JudgeClient = (batch: JudgeBatch, signal?: AbortSignal) => Promise<JudgeResult>;
 
 export type JudgeProvider = {
-  kind: "typesafe" | "chat";
+  kind: "typesafe" | "chat" | "none";
   /** The configured model id: the record in telemetry and recipes, never provider-authored text. */
   model: string;
   client: JudgeClient;
@@ -85,6 +85,14 @@ const fail = (
   class: cls,
   ...(status ? { status } : {}),
   latencyMs: Math.round(performance.now() - t0),
+});
+
+/** No model at all: a lane that runs checks-only policies. Any question abstains, unpriced. */
+export const noneProvider = (): JudgeProvider => ({
+  kind: "none",
+  model: "none",
+  client: async () => ({ ok: false, error: "no judge provider", class: "request", latencyMs: 0 }),
+  estimateUsd: () => 0,
 });
 
 // --- TypeSafe (System One) ---

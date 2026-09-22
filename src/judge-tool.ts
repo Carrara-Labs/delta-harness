@@ -18,6 +18,7 @@
 
 import {
   CLIPPED_KEY,
+  checkDefinition,
   classifyRow,
   type Decision,
   type JudgeLane,
@@ -31,6 +32,7 @@ import {
   resolveRows,
   TRUNCATED_KEY,
 } from "./judge";
+import { type Checks, type Derive, parseChecks, parseDerive } from "./judge-checks";
 import type { RecipeDefinition, RecipeStore } from "./judge-recipes";
 import { RECIPE_NAME, RECIPE_PURPOSE_MAX, recipeHash } from "./judge-recipes";
 import type { JudgeRail } from "./tools";
@@ -53,8 +55,12 @@ export type JudgeToolArgs = {
   judge_fields: string[];
   return_fields?: string[];
   questions: Record<string, JudgeQuestion>;
+  derive?: Derive;
+  checks?: Checks;
   combine?: { all?: string[]; any?: string[] };
   threshold: number;
+  /** Below this a score is a decided no; between it and `threshold`, unknown. Default = threshold. */
+  reject?: number;
   return: "matches" | "scores" | "counts";
 };
 
@@ -112,7 +118,15 @@ export function parseJudgment(
   rails: JudgeToolRails,
 ): Pick<
   JudgeToolArgs,
-  "judge_fields" | "return_fields" | "questions" | "combine" | "threshold" | "return"
+  | "judge_fields"
+  | "return_fields"
+  | "questions"
+  | "derive"
+  | "checks"
+  | "combine"
+  | "threshold"
+  | "reject"
+  | "return"
 > {
   const fail = (m: string) => new Error(m);
   const list = (v: unknown, name: string): string[] => {
@@ -130,16 +144,17 @@ export function parseJudgment(
     const coll = keyCollisions(v);
     if (coll.length) throw fail(`${name} collide after flattening: ${coll.join(", ")}`);
   }
-  const questions = parseQuestions(raw.questions, rails.budget.max_questions);
-  // A question may only name fields the judge is given: a dependency outside judge_fields would
-  // be silently unanswerable, which is how a "no" gets manufactured from missing evidence.
-  for (const [qn, q] of Object.entries(questions)) {
-    const outside = namedFields(q).filter((f) => !judge_fields.includes(f));
-    if (outside.length)
-      throw fail(
-        `question "${qn}" names ${outside.map((f) => `row.${f}`).join(", ")} which is not in judge_fields; add the field or drop the reference`,
-      );
-  }
+  const derive = raw.derive === undefined ? undefined : parseDerive(raw.derive, fail);
+  const checks = raw.checks === undefined ? undefined : parseChecks(raw.checks, fail);
+  // Checks alone can carry a judgment (no judge call at all); otherwise questions are required.
+  const questions =
+    raw.questions === undefined && checks
+      ? {}
+      : parseQuestions(raw.questions, rails.budget.max_questions);
+  // A question may only name fields the judge is given (or derives): a dependency outside them
+  // would be silently unanswerable, which is how a "no" gets manufactured from missing evidence.
+  checkDefinition(judge_fields, questions, derive, checks, fail);
+  const gateIds = { ...questions, ...(checks ?? {}) };
   let combine: JudgeToolArgs["combine"];
   if (raw.combine !== undefined) {
     if (!isObj(raw.combine) || own(raw.combine, "all") === own(raw.combine, "any"))
@@ -149,15 +164,18 @@ export function parseJudgment(
     if (
       !Array.isArray(ids) ||
       !ids.length ||
-      !ids.every((q) => typeof q === "string" && own(questions, q))
+      !ids.every((q) => typeof q === "string" && own(gateIds, q))
     )
-      throw fail(`combine.${key} must list known question ids`);
+      throw fail(`combine.${key} must list known question or check ids`);
     if (new Set(ids).size !== ids.length) throw fail(`combine.${key} lists a question twice`);
     combine = { [key]: ids as string[] };
   }
   const threshold = raw.threshold === undefined ? 0.5 : raw.threshold;
   if (typeof threshold !== "number" || !(threshold > 0 && threshold < 1))
     throw fail("threshold must be a number in (0,1)");
+  const reject = raw.reject;
+  if (reject !== undefined && (typeof reject !== "number" || !(reject > 0 && reject <= threshold)))
+    throw fail("reject must be a number in (0, threshold]");
   const ret = raw.return === undefined ? "matches" : raw.return;
   if (ret !== "matches" && ret !== "scores" && ret !== "counts")
     throw fail("return must be matches, scores or counts");
@@ -165,8 +183,11 @@ export function parseJudgment(
     judge_fields,
     ...(return_fields ? { return_fields } : {}),
     questions,
+    ...(derive ? { derive } : {}),
+    ...(checks ? { checks } : {}),
     ...(combine ? { combine } : {}),
     threshold,
+    ...(reject !== undefined ? { reject } : {}),
     return: ret,
   };
 }
@@ -174,7 +195,10 @@ export function parseJudgment(
 export type PerCallJudgment = {
   judge_fields: string[];
   questions: Record<string, JudgeQuestion>;
+  derive?: Derive;
+  checks?: Checks;
   threshold: number;
+  reject?: number;
   combine?: { all?: string[]; any?: string[] };
   recipe?: { name: string; hash: string; status: "promoted" | "draft"; adapted: boolean };
   effective_hash: string;
@@ -184,8 +208,11 @@ export type PerCallJudgment = {
 const JUDGE_ARG_KEYS = [
   "recipe",
   "questions",
+  "derive",
+  "checks",
   "replace",
   "threshold",
+  "reject",
   "judge_fields",
   "combine",
   "return_fields",
@@ -217,8 +244,8 @@ export function parsePerCallJudgment(
     for (const k of DEF_KEYS)
       if (loaded.definition[k] !== undefined) base[k] = loaded.definition[k];
     recipe = { name: loaded.name, hash: loaded.hash, status: loaded.status, adapted: false };
-  } else if (raw.questions === undefined) {
-    throw new Error("the judge needs a recipe name, or questions");
+  } else if (raw.questions === undefined && raw.checks === undefined) {
+    throw new Error("the judge needs a recipe name, or questions (or checks)");
   }
   const { recipe: _r, replace, ...overrides } = raw;
   if (replace !== undefined && typeof replace !== "boolean")
@@ -227,23 +254,28 @@ export function parsePerCallJudgment(
   // the tested generic question; ids must not collide) unless `replace: true`, which swaps the
   // set and drops the recipe's combine (its ids name the old questions). Live: an agent that
   // adapts writes the ask's rule as ONE question and means "also this", not "only this".
-  if (overrides.questions !== undefined && recipe) {
+  const blocks = ["questions", "derive", "checks"] as const;
+  if (recipe && blocks.some((k) => overrides[k] !== undefined)) {
     if (replace === true) {
+      for (const k of blocks) if (overrides[k] !== undefined) delete base[k];
       if (overrides.combine === undefined) delete base.combine;
     } else {
-      if (!isObj(overrides.questions)) throw new Error("judge.questions must be an object");
-      const baseQ = isObj(base.questions) ? base.questions : {};
-      const dup = Object.keys(overrides.questions).filter((k) => own(baseQ, k));
-      if (dup.length)
-        throw new Error(
-          `judge.questions: ${dup.join(", ")} already in the recipe; pick new ids, or replace: true to swap the set`,
-        );
-      overrides.questions = { ...baseQ, ...overrides.questions };
-      // Addition means every question gates: a caller combine could pick a subset and route
-      // around the recipe's question, so it is refused here (it belongs with replace: true).
+      for (const k of blocks) {
+        if (overrides[k] === undefined) continue;
+        if (!isObj(overrides[k])) throw new Error(`judge.${k} must be an object`);
+        const baseK = isObj(base[k]) ? base[k] : {};
+        const dup = Object.keys(overrides[k] as object).filter((id) => own(baseK, id));
+        if (dup.length)
+          throw new Error(
+            `judge.${k}: ${dup.join(", ")} already in the recipe; pick new ids, or replace: true to swap the set`,
+          );
+        overrides[k] = { ...baseK, ...(overrides[k] as object) };
+      }
+      // Addition means every question and check gates: a caller combine could pick a subset and
+      // route around the recipe's question, so it is refused here (it belongs with replace: true).
       if (overrides.combine !== undefined)
         throw new Error(
-          "judge.combine is not accepted when adding questions to a recipe; use replace: true to define your own set and combine",
+          "judge.combine is not accepted when adding to a recipe; use replace: true to define your own set and combine",
         );
       delete base.combine; // all over the union
     }
@@ -261,8 +293,11 @@ export function parsePerCallJudgment(
     judge_fields: j.judge_fields,
     ...(j.return_fields ? { return_fields: j.return_fields } : {}),
     questions: j.questions,
+    ...(j.derive ? { derive: j.derive } : {}),
+    ...(j.checks ? { checks: j.checks } : {}),
     ...(j.combine ? { combine: j.combine } : {}),
     threshold: j.threshold,
+    ...(j.reject !== undefined ? { reject: j.reject } : {}),
     return: j.return,
   };
   const effective_hash = recipeHash(definition);
@@ -271,7 +306,10 @@ export function parsePerCallJudgment(
   return {
     judge_fields: j.judge_fields,
     questions: j.questions,
+    ...(j.derive ? { derive: j.derive } : {}),
+    ...(j.checks ? { checks: j.checks } : {}),
     threshold: j.threshold,
+    ...(j.reject !== undefined ? { reject: j.reject } : {}),
     ...(j.combine ? { combine: j.combine } : {}),
     ...(recipe ? { recipe } : {}),
     effective_hash,
@@ -339,8 +377,11 @@ const DEF_KEYS = [
   "judge_fields",
   "return_fields",
   "questions",
+  "derive",
+  "checks",
   "combine",
   "threshold",
+  "reject",
   "return",
 ] as const;
 
@@ -366,7 +407,12 @@ export async function runJudgeTool(
     | undefined;
   let effective = raw;
   // The one-liner: no questions and no recipe named means the operator's default recipe.
-  if (raw.recipe === undefined && raw.questions === undefined && env.rails.recipes.default)
+  if (
+    raw.recipe === undefined &&
+    raw.questions === undefined &&
+    raw.checks === undefined &&
+    env.rails.recipes.default
+  )
     raw = { ...raw, recipe: env.rails.recipes.default };
   if (raw.recipe !== undefined) {
     if (typeof raw.recipe !== "string" || !RECIPE_NAME.test(raw.recipe))
@@ -487,6 +533,8 @@ export async function runJudgeTool(
     row_fields: args.judge_fields,
     ask: { literal: args.ask },
     questions: args.questions,
+    ...(args.derive ? { derive: args.derive } : {}),
+    ...(args.checks ? { checks: args.checks } : {}),
     mode: "shadow",
     batch: 5,
     max_rows: cap,
@@ -520,7 +568,7 @@ export async function runJudgeTool(
     ? own(args.combine, "all")
       ? (args.combine.all ?? [])
       : (args.combine.any ?? [])
-    : Object.keys(args.questions);
+    : [...Object.keys(args.questions), ...Object.keys(args.checks ?? {})];
   const mode: "all" | "any" = args.combine && own(args.combine, "any") ? "any" : "all";
   const byIndex = new Map(d.row_scores.map(([i, s]) => [i, s]));
   const matches: unknown[] = [];
@@ -544,11 +592,16 @@ export async function runJudgeTool(
     const { verdict, missing } = classifyRow(
       row,
       s,
-      args.judge_fields,
-      args.questions,
+      {
+        row_fields: args.judge_fields,
+        questions: args.questions,
+        ...(args.derive ? { derive: args.derive } : {}),
+        ...(args.checks ? { checks: args.checks } : {}),
+      },
       gate,
       mode,
       () => args.threshold,
+      () => args.reject ?? args.threshold,
     );
     if (verdict === "unknown") {
       unknownRows.push({ i, missing });
