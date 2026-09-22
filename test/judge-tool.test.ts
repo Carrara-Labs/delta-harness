@@ -12,13 +12,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { builtinTools } from "../src/builtins";
 import { loadConfig } from "../src/config";
-import { bindRow, JudgeLane, type JudgeResult, parseJudgeFile, projectRow } from "../src/judge";
+import { bindRow, JudgeLane, parseJudgeFile, projectRow } from "../src/judge";
+import type { JudgeResult } from "../src/judge-providers";
 import type { RecipeDefinition, RecipeStore } from "../src/judge-recipes";
 import { recipeHash } from "../src/judge-recipes";
 import { parseJudgeToolArgs, runJudgeTool, validateFields } from "../src/judge-tool";
 import { Queue } from "../src/queue";
 import { registerSecretValue, resetSecretRegistry } from "../src/scrub";
 import type { JudgeRail, ToolDef } from "../src/tools";
+import { fakeProvider } from "./_judge-fakes";
 import { makeDeps, textResult, toolCallResult } from "./helpers";
 
 const FILE = {
@@ -53,24 +55,27 @@ function fakeClient(
     state: { ask: string; rows: Record<string, unknown>[] };
     questions: Record<string, { instructions: string }>;
   }[] = [];
-  const client = async (
-    state: unknown,
-    questions: Record<string, unknown>,
-  ): Promise<JudgeResult> => {
-    const s = state as { ask: string; rows: Record<string, unknown>[] };
-    requests.push({ state: s, questions: questions as never });
+  const client = async (batch: {
+    ask: string;
+    rows: Record<string, unknown>[];
+    questions: Record<string, unknown>;
+  }): Promise<JudgeResult> => {
+    const s = batch;
+    const questions = batch.questions;
+    requests.push({ state: { ask: s.ask, rows: s.rows }, questions: questions as never });
     if (opts.delayMs) await new Promise((r) => setTimeout(r, opts.delayMs));
     if (opts.failFirst && requests.length === 1)
       return { ok: false, error: "gateway timeout", class: "timeout", latencyMs: 1 };
-    const answers: Record<string, unknown> = {};
+    const scores: Record<string, number> = {};
     for (const id of Object.keys(questions)) {
       const [qn, j] = id.split("__");
       const h = String((s.rows[Number(j)]?.roles as string[] | undefined)?.[0] ?? "");
-      answers[id] = { type: "noul", noul: table[h]?.[qn ?? ""] ?? 0.5 };
+      scores[id] = table[h]?.[qn ?? ""] ?? 0.5;
     }
     return {
       ok: true,
-      answers,
+      scores,
+      costUsd: 0,
       inputTokens: opts.tokens ?? 1_000,
       model: "jev-1.13.0",
       modelMatched: true,
@@ -170,9 +175,7 @@ function env(lane: JudgeLane, over: Partial<Parameters<typeof runJudgeTool>[1]> 
 const lane = (opts: { delayMs?: number; tokens?: number; failFirst?: boolean } = {}) =>
   new JudgeLane({
     policies: [],
-    client: fakeClient(TABLE, opts).client,
-    pricePerMtok: 1,
-    model: "jev-1.13.0",
+    provider: fakeProvider(fakeClient(TABLE, opts).client, 1, "jev-1.13.0"),
   });
 
 describe("projection keys and binding", () => {
@@ -255,7 +258,7 @@ describe("round 3 edges", () => {
       ),
     ).toThrow('question "q" names row.location');
     const fc = fakeClient(TABLE);
-    const l = new JudgeLane({ policies: [], client: fc.client, pricePerMtok: 1, model: "m" });
+    const l = new JudgeLane({ policies: [], provider: fakeProvider(fc.client, 1, "m") });
     const { env: e } = env(l);
     await runJudgeTool(
       {
@@ -545,9 +548,7 @@ describe("runJudgeTool", () => {
     const fc = fakeClient(TABLE);
     const l = new JudgeLane({
       policies: [],
-      client: fc.client,
-      pricePerMtok: 1,
-      model: "jev-1.13.0",
+      provider: fakeProvider(fc.client, 1, "jev-1.13.0"),
     });
     const { env: e, events, spent } = env(l);
     const out = JSON.parse(
@@ -704,7 +705,10 @@ describe("runJudgeTool", () => {
       }),
     );
     const { client, requests } = fakeClient(TABLE);
-    const l = new JudgeLane({ policies: f.policies, client, pricePerMtok: 1, model: "jev-1.13.0" });
+    const l = new JudgeLane({
+      policies: f.policies,
+      provider: fakeProvider(client, 1, "jev-1.13.0"),
+    });
     // slim bulk: one object per match list; an empty and a two-match list abstain as empty
     const slim = { _bulk: true, output: { data: [[ROWS[0]], [], [ROWS[1], ROWS[2]], [ROWS[3]]] } };
     const { env: e1, events } = env(l, {
@@ -843,9 +847,11 @@ describe("runJudgeTool", () => {
     // a save after a judge outage (every row abstained) is refused, the judgment still returned
     const down = new JudgeLane({
       policies: [],
-      client: async () => ({ ok: false, error: "boom", class: "request", latencyMs: 1 }),
-      pricePerMtok: 1,
-      model: "m",
+      provider: fakeProvider(
+        async () => ({ ok: false, error: "boom", class: "request", latencyMs: 1 }),
+        1,
+        "m",
+      ),
     });
     const { env: e2 } = env(down, { recipes: store });
     const o2 = JSON.parse(
@@ -874,9 +880,11 @@ describe("runJudgeTool", () => {
     expect(await runJudgeTool(BASE, e3)).toContain("no row list found");
     const down = new JudgeLane({
       policies: [],
-      client: async () => ({ ok: false, error: "boom", class: "request", latencyMs: 1 }),
-      pricePerMtok: 1,
-      model: "m",
+      provider: fakeProvider(
+        async () => ({ ok: false, error: "boom", class: "request", latencyMs: 1 }),
+        1,
+        "m",
+      ),
     });
     const { env: e4 } = env(down);
     const out = JSON.parse(
@@ -929,9 +937,7 @@ describe("registration and the run loop", () => {
     const fc = fakeClient(TABLE);
     const l = new JudgeLane({
       policies: [],
-      client: fc.client,
-      pricePerMtok: 1,
-      model: "jev-1.13.0",
+      provider: fakeProvider(fc.client, 1, "jev-1.13.0"),
     });
     let turn = 0;
     let judgeResult = "";
@@ -961,7 +967,6 @@ describe("registration and the run loop", () => {
       workspace: ws,
       judge: l,
       judgeTool: r,
-      judgePricePerMtok: 1,
       toolResultCap: 20_000,
     });
     const queue = new Queue(deps);
@@ -1009,9 +1014,7 @@ describe("registration and the run loop", () => {
     if (!policy) throw new Error("policy");
     const l = new JudgeLane({
       policies: [policy],
-      client: fakeClient(TABLE).client,
-      pricePerMtok: 1,
-      model: "m",
+      provider: fakeProvider(fakeClient(TABLE).client, 1, "m"),
     });
     let turn = 0;
     const chat = async () =>
@@ -1022,7 +1025,6 @@ describe("registration and the run loop", () => {
       workspace: ws,
       judge: l,
       judgeTool: r,
-      judgePricePerMtok: 1,
     });
     const queue = new Queue(deps);
     const done = await queue.wait(queue.enqueue({ input: "x" }).id);

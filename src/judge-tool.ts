@@ -71,8 +71,6 @@ export type JudgeToolEnv = {
   emitCall: (attrs: Record<string, unknown>) => void;
   emitDecision: (attrs: Record<string, unknown>) => void;
   signal?: AbortSignal;
-  /** Price per million input tokens, for the reservation. */
-  pricePerMtok: number;
 };
 
 /** Validate the shape of the agent's arguments. Field lists are validated separately, against the
@@ -496,7 +494,7 @@ export async function runJudgeTool(
   };
   // Reserve before dispatch, sized from the exact requests that would go out: all of it, or none.
   const nq = Object.keys(args.questions).length;
-  const estimate = (outboundChars(policy, args.ask, rows) / 3) * (env.pricePerMtok / 1e6);
+  const estimate = env.lane.estimateUsd(outboundChars(policy, args.ask, rows), nq);
   const granted = env.rail.reserve(estimate);
   if (granted < estimate)
     return `[tool error] judge: this run's judge budget ($${env.rails.budget.max_cost_per_run_usd}) cannot cover this call (about $${estimate.toFixed(4)}); judge fewer rows or fewer questions`;

@@ -171,7 +171,6 @@ export type Deps = {
   /** Rails for the agent-callable `judge` tool; present only when the operator enabled it. */
   judgeTool?: JudgeToolRails;
   /** The judge's input price, for the tool's spend reservation. */
-  judgePricePerMtok?: number;
   tools: Tools;
   workspace: string;
   /** Engine scratch root; defaults to the workspace (see config.scratchDir). */
@@ -619,7 +618,6 @@ export async function executeRun(
                   runJudgeTool(args, {
                     lane: deps.judge as JudgeLane,
                     rails: deps.judgeTool as JudgeToolRails,
-                    pricePerMtok: deps.judgePricePerMtok ?? 0,
                     rail: judgeRail,
                     recipes: recipeStore,
                     // A call id is a handle to THIS run's journal. The journal holds the post-cap
@@ -1882,16 +1880,15 @@ async function execCall(
         const rows = resolveRows(parsed, judgePolicy);
         const ask = resolveThreadAsk(judgePolicy.ask, runInputOf(run), priorInputs);
         if (!rows || ask === undefined || !kindMatches(judgePolicy, parsed)) return 0; // judge() will skip shape / no_ask / kind
-        return (
-          (outboundChars(
+        return deps.judge.estimateUsd(
+          outboundChars(
             judgePolicy,
             ask,
             liveRows(judgePolicy, rows.slice(0, judgePolicy.max_rows)).map(
               (i) => rows[i] as Record<string, unknown>,
             ),
-          ) /
-            3) *
-          ((deps.judgePricePerMtok ?? 0) / 1e6)
+          ),
+          Object.keys(judgePolicy.questions).length,
         );
       } catch {
         return 0;

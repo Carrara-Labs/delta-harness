@@ -2,17 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  JudgeLane,
-  type JudgeResult,
-  parseJudgeFile,
-  requireApplies,
-  withRequiredJudge,
-} from "../src/judge";
+import { JudgeLane, parseJudgeFile, requireApplies, withRequiredJudge } from "../src/judge";
+import type { JudgeResult } from "../src/judge-providers";
 import { fsRecipeStore, recipeHash } from "../src/judge-recipes";
 import { parsePerCallJudgment, validateRequiredDefaults } from "../src/judge-tool";
 import { Queue } from "../src/queue";
 import type { ToolDef } from "../src/tools";
+import { fakeProvider } from "./_judge-fakes";
 import { makeDeps, textResult, toolCallResult } from "./helpers";
 
 const DEF = {
@@ -342,18 +338,26 @@ describe("require: the run loop", () => {
     '{"output":{"data":[{"headline":"PM","location":"Paris"},{"headline":"Eng","location":"Lyon"}]}}';
   function fakeClient(score: (r: Record<string, unknown>, q: string) => number) {
     const calls: { questions: Record<string, unknown> }[] = [];
-    const client = async (
-      state: unknown,
-      questions: Record<string, unknown>,
-    ): Promise<JudgeResult> => {
+    const client = async (batch: {
+      rows: Record<string, unknown>[];
+      questions: Record<string, unknown>;
+    }): Promise<JudgeResult> => {
+      const questions = batch.questions;
       calls.push({ questions });
-      const s = state as { rows: Record<string, unknown>[] };
-      const answers: Record<string, unknown> = {};
+      const scores: Record<string, number> = {};
       for (const id of Object.keys(questions)) {
         const [qn, jj] = id.split("__");
-        answers[id] = { type: "noul", noul: score(s.rows[Number(jj)] ?? {}, qn ?? "") };
+        scores[id] = score(batch.rows[Number(jj)] ?? {}, qn ?? "");
       }
-      return { ok: true, answers, inputTokens: 100, model: "m", modelMatched: true, latencyMs: 1 };
+      return {
+        ok: true,
+        scores,
+        inputTokens: 100,
+        costUsd: 0,
+        model: "m",
+        modelMatched: true,
+        latencyMs: 1,
+      };
     };
     return { client, calls };
   }
@@ -380,7 +384,10 @@ describe("require: the run loop", () => {
     }).save("fits", "p", DEF, false);
     const file = parseJudgeFile(JSON.stringify(FILE()));
     const { client, calls } = fakeClient(score);
-    const judge = new JudgeLane({ policies: file.policies, client, pricePerMtok: 1, model: "m" });
+    const judge = new JudgeLane({
+      policies: file.policies,
+      provider: fakeProvider(client, 1, "m"),
+    });
     const seen: Record<string, unknown>[] = [];
     const wrapped = withRequiredJudge(fetchTool(seen), file.policies[0]!);
     let turn = 0;

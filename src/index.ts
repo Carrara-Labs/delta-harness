@@ -23,7 +23,8 @@ import { openDb } from "./db";
 import { Events } from "./events";
 import { Exporter } from "./exporter";
 import { sweepTrash } from "./files";
-import { JudgeLane, makeJudgeClient, withRequiredJudge } from "./judge";
+import { JudgeLane, withRequiredJudge } from "./judge";
+import { chatProvider, typesafeProvider } from "./judge-providers";
 import { fsRecipeStore } from "./judge-recipes";
 import { validateRequiredDefaults } from "./judge-tool";
 import { acquireLease, releaseLease, renewLease } from "./lease";
@@ -100,20 +101,22 @@ function buildDeps(cfg: Config, dbPath: string): Deps {
     : undefined;
   // The judge lane: one process-wide instance (its in-flight bound and cooldown are shared by
   // every run), built only when the key + egress authorization are present AND a policy exists.
-  if (cfg.judge) registerSecretValue("DELTA_JUDGE_KEY", cfg.judge.key); // an echoing endpoint never lands the key in a row or an event
-  const judge =
-    cfg.judge && (cfg.judgePolicies.length || cfg.judgeTool)
-      ? new JudgeLane({
-          policies: cfg.judgePolicies,
-          client: makeJudgeClient({
-            url: cfg.judge.url,
-            key: cfg.judge.key,
-            model: cfg.judge.model,
-            timeoutMs: cfg.judge.timeoutMs,
-          }),
-          pricePerMtok: cfg.judge.pricePerMtok,
+  if (cfg.judge?.kind === "typesafe") registerSecretValue("DELTA_JUDGE_KEY", cfg.judge.key); // an echoing endpoint never lands the key in a row or an event
+  const judgeProvider = !cfg.judge
+    ? undefined
+    : cfg.judge.kind === "chat"
+      ? chatProvider({
           model: cfg.judge.model,
+          // The operator's providers pinned to the judge model, no fallback to the main lane.
+          providers: cfg.providers
+            .filter((p) => !(p.api === "responses" && /claude/i.test(cfg.judge?.model ?? "")))
+            .map((p) => ({ ...p, models: [cfg.judge?.model ?? ""] })),
+          timeoutMs: cfg.judge.timeoutMs,
         })
+      : typesafeProvider(cfg.judge);
+  const judge =
+    judgeProvider && (cfg.judgePolicies.length || cfg.judgeTool)
+      ? new JudgeLane({ policies: cfg.judgePolicies, provider: judgeProvider })
       : undefined;
   return {
     db,
@@ -121,7 +124,6 @@ function buildDeps(cfg: Config, dbPath: string): Deps {
     chat,
     ...(chatUtility ? { chatUtility } : {}),
     ...(judge ? { judge } : {}),
-    ...(judge && cfg.judge ? { judgePricePerMtok: cfg.judge.pricePerMtok } : {}),
     ...(judge && cfg.judgeTool ? { judgeTool: cfg.judgeTool } : {}),
     tools,
     workspace: cfg.workspace,

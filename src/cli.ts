@@ -410,6 +410,7 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
     JUDGE_DEFAULTS,
   } = await import("./judge");
   const { registerSecretValue, scrubText } = await import("./scrub");
+  const { chatProvider } = await import("./judge-providers");
   const path = argv[0];
   if (!path || argv.includes("--help")) {
     console.error(
@@ -453,13 +454,33 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
     const tool = String(fx.tool ?? "");
     const price =
       Number(env.DELTA_JUDGE_PRICE_PER_MTOK) > 0 ? Number(env.DELTA_JUDGE_PRICE_PER_MTOK) : 0.042;
+    const spec = file.provider ?? { kind: "typesafe" as const };
+    const chatModel =
+      spec.kind === "chat"
+        ? (spec.model ??
+          env.DELTA_JUDGE_MODEL?.trim() ??
+          env.DELTA_UTILITY_MODEL ??
+          "anthropic/claude-haiku-4.5")
+        : undefined;
+    const estimateUsd = (chars: number, questions: number) =>
+      chatModel
+        ? chatProvider({ model: chatModel, providers: [], timeoutMs: 0 }).estimateUsd(
+            chars,
+            questions,
+          )
+        : (chars / 3) * (price / 1e6);
     const out: Record<string, unknown> = {
       safe_mode: safeMode ? "ON (DELTA_SAFE_MODE=1: the lane would not exist)" : "off",
-      egress:
-        env.DELTA_JUDGE_EGRESS === "1"
-          ? "authorized"
-          : "OFF (DELTA_JUDGE_EGRESS is not 1: the lane would not exist)",
-      key: key ? "set" : "MISSING (the lane would not exist)",
+      provider: chatModel ? `chat (${chatModel}, the operator's own providers)` : "typesafe",
+      ...(chatModel
+        ? {}
+        : {
+            egress:
+              env.DELTA_JUDGE_EGRESS === "1"
+                ? "authorized"
+                : "OFF (DELTA_JUDGE_EGRESS is not 1: the lane would not exist)",
+            key: key ? "set" : "MISSING (the lane would not exist)",
+          }),
       tool_section: file.tool
         ? { enabled: file.tool.enabled, fields: file.tool.fields, budget: file.tool.budget }
         : "absent (judge tool not registered)",
@@ -509,8 +530,8 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
     out.requests = Math.ceil(judged.length / policy.batch);
     out.outbound = {
       chars,
-      reserve_usd: Number(((chars / 3) * (price / 1e6)).toFixed(6)),
-      price_per_mtok: price,
+      reserve_usd: Number(estimateUsd(chars, Object.keys(policy.questions).length).toFixed(6)),
+      ...(chatModel ? {} : { price_per_mtok: price }),
     };
     out.threshold = policy.threshold ?? "none (shadow counts nothing)";
     // A policy written for several tiers names fields that a given tier lacks: informational.

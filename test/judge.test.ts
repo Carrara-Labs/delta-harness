@@ -20,9 +20,6 @@ import {
   getPath,
   JudgeLane,
   type JudgePolicy,
-  type JudgeResult,
-  makeJudgeClient,
-  noulOf,
   parseJudgeFile,
   projectRow,
   qid,
@@ -30,9 +27,18 @@ import {
   resolveRows,
   tagResult,
 } from "../src/judge";
+import {
+  CHAT_JUDGE_SYSTEM,
+  chatProvider,
+  type JudgeResult,
+  noulOf,
+  parseScores,
+  typesafeProvider,
+} from "../src/judge-providers";
 import { Queue } from "../src/queue";
 import { registerSecretValue, resetSecretRegistry } from "../src/scrub";
 import type { ToolDef } from "../src/tools";
+import { fakeProvider } from "./_judge-fakes";
 import { makeDeps, textResult, toolCallResult } from "./helpers";
 
 const POLICY = {
@@ -535,90 +541,180 @@ function hangFetch(): typeof fetch {
     )) as never;
 }
 
-describe("the client", () => {
-  const cfg = { url: "https://judge.test/v1", key: "KEY-XYZ", model: "jev-1.13.0", timeoutMs: 50 };
-  test("sends state+model+questions with the key only in the header; maps answers and usage", async () => {
+describe("the typesafe provider", () => {
+  const cfg = {
+    url: "https://judge.test/v1",
+    key: "KEY-XYZ",
+    model: "jev-1.13.0",
+    timeoutMs: 50,
+    pricePerMtok: 1_000_000,
+  };
+  const batch = { ask: "x", rows: [{ h: 1 }], questions: { a: { instructions: "?" } } };
+  const empty = { ask: "", rows: [], questions: {} };
+  test("sends state+model+noul questions with the key only in the header; maps answers, usage and cost", async () => {
     let seen: { url: string; init: RequestInit } | undefined;
-    const client = makeJudgeClient({
+    const p = typesafeProvider({
       ...cfg,
       fetch: (async (url: string, init: RequestInit) => {
         seen = { url, init };
         return new Response(
           JSON.stringify({
             model: "jev-1.13.0",
-            answers: { a: { type: "noul", noul: 0.9 } },
+            answers: { a: { type: "noul", noul: 0.9 }, zz: { type: "noul", noul: 0.1 } },
             usage: { input_tokens: 42 },
           }),
         );
       }) as never,
     });
-    const r = await client({ ask: "x", rows: [] }, { a: { type: "noul", instructions: "?" } });
+    expect(p.kind).toBe("typesafe");
+    expect(p.estimateUsd(300, 1)).toBeCloseTo(100, 6); // 100 tokens at $1M/Mtok
+    const r = await p.client(batch);
     expect(r.ok).toBe(true);
     if (r.ok) {
       expect(r.inputTokens).toBe(42);
-      expect(r.answers.a).toEqual({ type: "noul", noul: 0.9 });
+      expect(r.scores).toEqual({ a: 0.9 }); // only requested ids count
+      expect(r.costUsd).toBeCloseTo(42, 6);
     }
     expect(seen?.url).toBe(cfg.url);
     expect((seen?.init.headers as Record<string, string>).Authorization).toBe("Bearer KEY-XYZ");
+    const body = JSON.parse(String(seen?.init.body));
     expect(String(seen?.init.body)).not.toContain("KEY-XYZ");
-    expect(JSON.parse(String(seen?.init.body)).model).toBe("jev-1.13.0");
+    expect(body.model).toBe("jev-1.13.0");
+    expect(body.state).toEqual({ ask: "x", rows: [{ h: 1 }] });
+    expect(body.questions.a).toEqual({ type: "noul", instructions: "?" });
   });
 
   test("an echoing or hostile endpoint cannot land the key, a fake model id, or a poisoned usage figure", async () => {
     resetSecretRegistry();
     registerSecretValue("DELTA_JUDGE_KEY", "KEY-XYZ");
-    const echo = makeJudgeClient({
+    const echo = typesafeProvider({
       ...cfg,
       fetch: (async (_: string, init: RequestInit) =>
         new Response(`bad: ${(init.headers as Record<string, string>).Authorization}`, {
           status: 400,
         })) as never,
     });
-    const e = await echo({}, {});
+    const e = await echo.client(empty);
     expect(e.ok).toBe(false);
     if (!e.ok) expect(e.error).not.toContain("KEY-XYZ");
-    const hostile = makeJudgeClient({
+    const hostile = typesafeProvider({
       ...cfg,
       fetch: (async () =>
         new Response(
           '{"model":"Bearer KEY-XYZ","answers":{},"usage":{"input_tokens":1e309}}',
         )) as never,
     });
-    const h = await hostile({}, {});
+    const h = await hostile.client(empty);
     expect(h.ok).toBe(true);
     if (h.ok) {
       expect(h.model).toBe("jev-1.13.0"); // provider text is never the record, only a match flag
       expect(h.modelMatched).toBe(false);
       expect(h.inputTokens).toBe(0); // Infinity is not a count
     }
-    const echoId = makeJudgeClient({
+    const echoId = typesafeProvider({
       ...cfg,
       fetch: (async () => new Response('{"model":"KEY-XYZ","answers":{}}')) as never,
     });
-    const ei = await echoId({}, {});
+    const ei = await echoId.client(empty);
     if (ei.ok) expect(JSON.stringify(ei)).not.toContain("KEY-XYZ");
     resetSecretRegistry();
   });
 
   test("timeouts, cancellation, non-2xx and non-JSON come back as classified failures, never throws", async () => {
-    const hang = makeJudgeClient({ ...cfg, fetch: hangFetch() });
-    const t = await hang({}, {});
+    const hang = typesafeProvider({ ...cfg, fetch: hangFetch() });
+    const t = await hang.client(empty);
     expect(t.ok).toBe(false);
     if (!t.ok) expect(t.class).toBe("timeout");
     const ac = new AbortController();
-    const p = makeJudgeClient({ ...cfg, timeoutMs: 10_000, fetch: hangFetch() })({}, {}, ac.signal);
+    const p = typesafeProvider({ ...cfg, timeoutMs: 10_000, fetch: hangFetch() }).client(
+      empty,
+      ac.signal,
+    );
     ac.abort();
     const c = await p;
     if (!c.ok) expect(c.class).toBe("timeout"); // the run's cancellation reaches the request
-    const r429 = makeJudgeClient({
+    const r429 = typesafeProvider({
       ...cfg,
       fetch: (async () => new Response("slow down", { status: 429 })) as never,
     });
-    const q = await r429({}, {});
+    const q = await r429.client(empty);
     if (!q.ok) expect(q.class).toBe("transient"); // 429 is retriable in the shared taxonomy
-    const junk = makeJudgeClient({ ...cfg, fetch: (async () => new Response("<html>")) as never });
-    const j = await junk({}, {});
+    const junk = typesafeProvider({
+      ...cfg,
+      fetch: (async () => new Response("<html>")) as never,
+    });
+    const j = await junk.client(empty);
     if (!j.ok) expect(j.class).toBe("request");
+  });
+});
+
+describe("the chat provider", () => {
+  const batch = {
+    ask: "x",
+    rows: [{ h: "a" }, { h: "b" }],
+    questions: { fits__0: { instructions: "?" }, fits__1: { instructions: "?" } },
+  };
+  const replyRes = (content: string, model = "anthropic/claude-haiku-4.5") => ({
+    ok: true as const,
+    model,
+    message: { role: "assistant" as const, content },
+    finishReason: "stop",
+    usage: { input: 500, output: 20, cacheRead: 0, cacheWrite: 0, total: 520, costUsd: 0.001 },
+    latencyMs: 3,
+  });
+  test("asks for one JSON object, only requested ids with a number in [0,1] count, null and junk abstain", async () => {
+    let seen: { messages: { role: string; content: unknown }[]; maxTokens?: number } | undefined;
+    const p = chatProvider({
+      model: "anthropic/claude-haiku-4.5",
+      providers: [],
+      timeoutMs: 1000,
+      chat: (async (_: unknown, req: typeof seen) => {
+        seen = req;
+        return replyRes(
+          'Sure: ```json\n{"fits__0": 0.9, "fits__1": null, "zz": 0.2, "extra": "x"}\n```',
+        );
+      }) as never,
+    });
+    expect(p.kind).toBe("chat");
+    const r = await p.client(batch);
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.scores).toEqual({ fits__0: 0.9 });
+      expect(r.costUsd).toBe(0.001);
+      expect(r.inputTokens).toBe(500);
+      expect(r.modelMatched).toBe(true);
+    }
+    expect(seen?.messages[0]?.content).toBe(CHAT_JUDGE_SYSTEM);
+    expect(JSON.parse(String(seen?.messages[1]?.content))).toEqual(batch);
+    expect(seen?.maxTokens).toBe(32 + 16 * 2);
+    expect(parseScores("no json here", ["a"])).toEqual({});
+    expect(parseScores('{"a": 1.5, "b": "0.4", "c": 0}', ["a", "b", "c"])).toEqual({ c: 0 });
+    expect(p.estimateUsd(3000, 2)).toBeGreaterThan(0); // priced through the harness table
+  });
+  test("a failed or malformed reply abstains the batch as a classified failure; the model name is the record", async () => {
+    const down = chatProvider({
+      model: "m",
+      providers: [],
+      timeoutMs: 1000,
+      chat: (async () => ({ ok: false, model: "m", error: "boom", status: 503 })) as never,
+    });
+    const d = await down.client(batch);
+    expect(d.ok).toBe(false);
+    if (!d.ok) expect(d.class).toBe("transient");
+    const junk = chatProvider({
+      model: "m",
+      providers: [],
+      timeoutMs: 1000,
+      chat: (async () => replyRes("nope", "other")) as never,
+    });
+    const j = await junk.client(batch);
+    expect(j.ok).toBe(true);
+    if (j.ok) {
+      expect(j.scores).toEqual({}); // billed, no answers: the lane abstains and still charges
+      expect(j.costUsd).toBe(0.001);
+      expect(j.model).toBe("m");
+      expect(j.modelMatched).toBe(false);
+    }
   });
 });
 
@@ -634,12 +730,11 @@ function fakeClient(
   let inFlight = 0;
   let peak = 0;
   const client = async (
-    state: unknown,
-    questions: Record<string, unknown>,
+    batch: { ask: string; rows: Record<string, unknown>[]; questions: Record<string, unknown> },
     signal?: AbortSignal,
   ): Promise<JudgeResult> => {
-    const s = state as { ask: string; rows: Record<string, unknown>[] };
-    calls.push({ state: s, questions });
+    const s = batch;
+    calls.push({ state: { ask: s.ask, rows: s.rows }, questions: batch.questions });
     inFlight++;
     peak = Math.max(peak, inFlight);
     try {
@@ -655,13 +750,13 @@ function fakeClient(
       }
       if (opts.fail?.(calls.length))
         return { ok: false, error: "boom", class: "transient", status: 500, latencyMs: 1 };
-      const answers: Record<string, unknown> = {};
-      for (let j = 0; j < s.rows.length; j++)
-        answers[qid("fits", j)] = { type: "noul", noul: score(s.rows[j] ?? {}) };
+      const scores: Record<string, number> = {};
+      for (let j = 0; j < s.rows.length; j++) scores[qid("fits", j)] = score(s.rows[j] ?? {});
       return {
         ok: true,
-        answers,
+        scores,
         inputTokens: 100,
+        costUsd: 0,
         model: "jev-1.13.0",
         modelMatched: true,
         latencyMs: 1,
@@ -705,7 +800,7 @@ describe("JudgeLane.judge (shadow)", () => {
   test("scores rows in batches, counts would-filter against the threshold, never touches the result", async () => {
     const { client, calls } = fakeClient((r) => (String(r.headline).includes("PM") ? 0.9 : 0.1));
     const policy = policy1();
-    const lane = new JudgeLane({ policies: [policy], client, pricePerMtok: 0.042, model: "m" });
+    const lane = new JudgeLane({ policies: [policy], provider: fakeProvider(client, 0.042, "m") });
     const rows = [
       { headline: "PM" },
       { headline: "Eng" },
@@ -733,7 +828,7 @@ describe("JudgeLane.judge (shadow)", () => {
   test("a row on which no field resolves is never sent: it abstains as empty, indices hold, an all-empty page is skipped", async () => {
     const { client, calls } = fakeClient((r) => (String(r.headline).includes("PM") ? 0.9 : 0.1));
     const policy = policy1();
-    const lane = new JudgeLane({ policies: [policy], client, pricePerMtok: 0.042, model: "m" });
+    const lane = new JudgeLane({ policies: [policy], provider: fakeProvider(client, 0.042, "m") });
     const rows = [{ headline: "PM" }, {}, { other: 1 }, { headline: "Eng" }, { headline: "PM" }];
     const d = await lane.judge(
       policy,
@@ -765,7 +860,7 @@ describe("JudgeLane.judge (shadow)", () => {
   test("a result declaring another row kind, or none, is skipped (kind) with its rows abstained, never sent", async () => {
     const { client, calls } = fakeClient(() => 0.9);
     const policy = { ...policy1(), kind: { path: "_rows_kind", is: "person" } };
-    const lane = new JudgeLane({ policies: [policy], client, pricePerMtok: 0.042, model: "m" });
+    const lane = new JudgeLane({ policies: [policy], provider: fakeProvider(client, 0.042, "m") });
     const company = JSON.stringify({
       _rows_kind: "company",
       output: { data: [{ headline: "Acme" }, { headline: "Beta" }] },
@@ -814,7 +909,7 @@ describe("JudgeLane.judge (shadow)", () => {
   test("a failed batch abstains for its rows only; no ask / bad shape / non-JSON skip cleanly", async () => {
     const { client } = fakeClient(() => 0.5, { fail: (n) => n === 1 });
     const policy = policy1();
-    const lane = new JudgeLane({ policies: [policy], client, pricePerMtok: 0.042, model: "m" });
+    const lane = new JudgeLane({ policies: [policy], provider: fakeProvider(client, 0.042, "m") });
     const d = await lane.judge(
       policy,
       { result: result(rowsN(3)), runInput: "QUESTION: x", callId: "c" },
@@ -853,9 +948,7 @@ describe("JudgeLane.judge (shadow)", () => {
     const policy = policy1();
     const lane = new JudgeLane({
       policies: [policy],
-      client,
-      pricePerMtok: 0.042,
-      model: "m",
+      provider: fakeProvider(client, 0.042, "m"),
       now: () => t,
     });
     // 20 rows at batch 2 = 10 requests; the lane must stop sending after the third failure
@@ -886,7 +979,7 @@ describe("JudgeLane.judge (shadow)", () => {
     const [p] = parseJudgeFile(withRows({ max_rows: 3 })).policies;
     if (!p) throw new Error("policy");
     const { client } = fakeClient(() => 0.5);
-    const lane = new JudgeLane({ policies: [p], client, pricePerMtok: 0.042, model: "m" });
+    const lane = new JudgeLane({ policies: [p], provider: fakeProvider(client, 0.042, "m") });
     const d = await lane.judge(
       p,
       { result: result(rowsN(5)), runInput: "QUESTION: x", callId: "c" },
@@ -901,9 +994,7 @@ describe("JudgeLane.judge (shadow)", () => {
     const slowC = fakeClient(() => 0.5, { delayMs: 200 });
     const slow = new JudgeLane({
       policies: [policy1()],
-      client: slowC.client,
-      pricePerMtok: 0.042,
-      model: "m",
+      provider: fakeProvider(slowC.client, 0.042, "m"),
     });
     const t0 = performance.now();
     const e = await slow.judge(
@@ -922,9 +1013,7 @@ describe("JudgeLane.judge (shadow)", () => {
     const policy = policy1();
     const lane = new JudgeLane({
       policies: [policy],
-      client: c.client,
-      pricePerMtok: 0.042,
-      model: "m",
+      provider: fakeProvider(c.client, 0.042, "m"),
     });
     // 6 results × 5 batches each, all at once: never more than 4 requests in flight
     const all = await Promise.all(
@@ -963,7 +1052,7 @@ describe("JudgeLane.judge (shadow)", () => {
     const res = `{"output":{"data":[{"headline":"ok1"},{"headline":"x","roles":${deep}},{"headline":"ok2"},{"headline":"ok3"}]}}`;
     const { client, calls } = fakeClient(() => 0.5);
     const policy = policy1();
-    const lane = new JudgeLane({ policies: [policy], client, pricePerMtok: 0.042, model: "m" });
+    const lane = new JudgeLane({ policies: [policy], provider: fakeProvider(client, 0.042, "m") });
     const d = await lane.judge(
       policy,
       { result: res, runInput: "QUESTION: x", callId: "c" },
@@ -994,6 +1083,7 @@ describe("config + bundle", () => {
     expect(off.judgePolicies).toHaveLength(1);
     const on = loadConfig({ DELTA_WORKSPACE: ws, DELTA_JUDGE_KEY: "k", DELTA_JUDGE_EGRESS: "1" });
     expect(on.judge).toEqual({
+      kind: "typesafe",
       url: "https://api.typesafe.ai/v1/systemone",
       key: "k",
       model: "jev-1.13.0",
@@ -1118,7 +1208,10 @@ describe("run-loop integration", () => {
     const chat = async () =>
       turn++ === 0 ? toolCallResult("search", {}, "call_s1") : textResult("done");
     const { client, calls } = fakeClient((r) => (String(r.headline).startsWith("PM") ? 0.8 : 0.2));
-    const judge = new JudgeLane({ policies: [policy1()], client, pricePerMtok: 1_000, model: "m" });
+    const judge = new JudgeLane({
+      policies: [policy1()],
+      provider: fakeProvider(client, 1_000, "m"),
+    });
     const deps = makeDeps(chat as never, new Map([["search", search(payload)]]), {
       workspace: ws,
       judge,
@@ -1184,7 +1277,10 @@ describe("run-loop integration", () => {
     };
     const { client } = fakeClient((r) => (String(r.headline).startsWith("PM") ? 0.8 : 0.2));
     const tagPolicy = { ...policy1(), mode: "tag" as const };
-    const judge = new JudgeLane({ policies: [tagPolicy], client, pricePerMtok: 1_000, model: "m" });
+    const judge = new JudgeLane({
+      policies: [tagPolicy],
+      provider: fakeProvider(client, 1_000, "m"),
+    });
     const deps = makeDeps(chat as never, new Map([["search", search(payload)]]), {
       workspace: ws,
       judge,
@@ -1233,7 +1329,7 @@ describe("run-loop integration", () => {
     const { client, calls } = fakeClient(() => 0.5);
     const deps = makeDeps(chat as never, new Map([["search", search(payload)]]), {
       workspace: ws,
-      judge: new JudgeLane({ policies: [policy1()], client, pricePerMtok: 0.042, model: "m" }),
+      judge: new JudgeLane({ policies: [policy1()], provider: fakeProvider(client, 0.042, "m") }),
     });
     const queue = new Queue(deps);
     const run = queue.enqueue({ input: "QUESTION: x" });
@@ -1255,13 +1351,58 @@ describe("run-loop integration", () => {
       workspace: mkdtempSync(join(tmpdir(), "delta-judge-run3-")),
       judge: new JudgeLane({
         policies: [policy1()],
-        client: c2.client,
-        pricePerMtok: 0.042,
-        model: "m",
+        provider: fakeProvider(c2.client, 0.042, "m"),
       }),
     });
     const q2 = new Queue(deps2);
     expect((await q2.wait(q2.enqueue({ input: "QUESTION: x" }).id)).status).toBe("done");
     expect(c2.calls).toHaveLength(0);
+  });
+});
+
+describe("the provider spec", () => {
+  const base = () =>
+    JSON.stringify({
+      version: 1,
+      policies: {
+        p: {
+          on: "tool.result",
+          tool: "search",
+          rows: "output.data",
+          row_fields: ["headline"],
+          ask: { literal: "x" },
+          questions: { fits: { instructions: "?" } },
+        },
+      },
+    });
+  test("chat needs no key and no egress, rides the utility model by default, and is off in safe mode; a bad spec fails boot", () => {
+    const ws = mkdtempSync(join(tmpdir(), "delta-judge-"));
+    const withProvider = (provider: unknown) => JSON.stringify({ ...JSON.parse(base()), provider });
+    writeFileSync(join(ws, "judge.json"), withProvider({ kind: "chat" }));
+    const chat = loadConfig({ DELTA_WORKSPACE: ws });
+    expect(chat.judge).toEqual({
+      kind: "chat",
+      model: "anthropic/claude-haiku-4.5",
+      timeoutMs: 8_000,
+    });
+    writeFileSync(
+      join(ws, "judge.json"),
+      withProvider({ kind: "chat", model: "openai/gpt-6-mini" }),
+    );
+    expect(loadConfig({ DELTA_WORKSPACE: ws, DELTA_JUDGE_MODEL: "x" }).judge).toMatchObject({
+      model: "openai/gpt-6-mini", // the file wins over the env
+    });
+    expect(loadConfig({ DELTA_WORKSPACE: ws, DELTA_SAFE_MODE: "1" }).judge).toBeUndefined();
+    expect(() => parseJudgeFile(withProvider({ kind: "llm" }))).toThrow("kind must be");
+    expect(() => parseJudgeFile(withProvider({ kind: "typesafe", model: "x" }))).toThrow(
+      "DELTA_JUDGE_MODEL",
+    );
+    expect(() => parseJudgeFile(withProvider({ kind: "chat", url: "x" }))).toThrow("unknown key");
+    // typesafe stays the default and still needs the key + egress
+    writeFileSync(join(ws, "judge.json"), withProvider({ kind: "typesafe" }));
+    expect(loadConfig({ DELTA_WORKSPACE: ws, DELTA_JUDGE_KEY: "k" }).judge).toBeUndefined();
+    expect(
+      loadConfig({ DELTA_WORKSPACE: ws, DELTA_JUDGE_KEY: "k", DELTA_JUDGE_EGRESS: "1" }).judge,
+    ).toMatchObject({ kind: "typesafe", model: "jev-1.13.0" });
   });
 });

@@ -1,26 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
-// The judge lane (spec docs/spec-judge-lane.md, slice 1): fast typed judgments a System One model
-// (TypeSafe Jev, `POST /v1/systemone`) makes on tool results, declared by the OPERATOR in the
-// bundle's `judge.json` and configured like the utility lane: a key, a model, off by default.
+// The judge lane (docs/spec-judge-lane.md, spec-judge-tool.md, spec-judge-required.md,
+// spec-judge-generic.md): fast per-row judgments on tool results, declared by the OPERATOR in the
+// bundle's `judge.json`. A provider (judge-providers.ts) answers the questions; the lane never
+// speaks a wire.
 //
-// Slice 1 is SHADOW ONLY. The engine judges rows of a tool result and records per-row scores; the
-// result the model sees is the same string, byte for byte (it is never re-serialized). That is
-// what makes the lane safe to run on a live lane while its thresholds are chosen from real data.
+// Modes: `shadow` records scores and leaves the result byte for byte; `tag` splices a verdict
+// block into the head of the result; `filter` removes the rejected rows as well. The agent may
+// also judge on its own terms through the `judge` tool and the recipe shelf, and a `require`
+// rule makes a judgment part of a large fetch's parameters.
 //
 // Invariants the rest of the engine leans on:
-//  · The judge never generates: it answers Noul questions (probability a statement is true) over
-//    a state the engine assembles from an explicit allowlist of row fields plus the user's ask,
-//    which the operator locates in the run input with a marker (never the whole dispatch card).
-//    Nothing it returns is ever inserted anywhere the model reads.
+//  · The judge answers yes/no questions over a state the engine assembles from an explicit
+//    allowlist of row fields plus the user's ask, which the operator locates in the run input
+//    with a marker (never the whole dispatch card). Missing evidence is never a "no".
 //  · It never throws into a turn, runs only AFTER the tool outcome is durable, never outlives its
 //    deadline or the run's cancellation, and never loses a row: a failed, malformed, timed-out or
 //    unsent request abstains for its rows.
-//  · The agent cannot call it and cannot edit its policies (judge.json is a FIXED operator file).
-//  · What leaves the box is the projected rows and the ask, scrubbed leaf by leaf, and only when
-//    the operator authorized egress (DELTA_JUDGE_EGRESS=1) on top of supplying a key. The key is
-//    registered as a secret value at boot, so an echoing endpoint cannot land it in an event.
+//  · judge.json is a FIXED operator file; what the agent may add rides the operator's rails.
+//  · What leaves the box is the projected rows and the ask, scrubbed leaf by leaf, and only to
+//    a provider the operator configured (a third-party classifier needs DELTA_JUDGE_EGRESS=1).
 
-import { type ProviderErrorClass, providerErrorClass } from "./provider";
+import type { JudgeBatch, JudgeProvider, JudgeResult } from "./judge-providers";
 import { scrubText } from "./scrub";
 import type { ToolDef } from "./tools";
 
@@ -132,7 +132,15 @@ export type JudgeToolRails = {
   };
 };
 
-export type JudgeFile = { version: 1; policies: JudgePolicy[]; tool?: JudgeToolRails };
+/** Who answers: TypeSafe's classifier (the default when a key is set) or any chat model through
+ * the operator's configured providers. */
+export type JudgeProviderSpec = { kind: "typesafe" } | { kind: "chat"; model?: string };
+export type JudgeFile = {
+  version: 1;
+  policies: JudgePolicy[];
+  tool?: JudgeToolRails;
+  provider?: JudgeProviderSpec;
+};
 export const TOOL_DEFAULTS: JudgeToolRails["budget"] = {
   max_cost_per_run_usd: 0.25,
   max_rows_per_call: 500,
@@ -162,7 +170,6 @@ export const RESULT_DEADLINE_MS = 8_000;
 /** Consecutive failed requests that pause the lane, and for how long. */
 const COOLDOWN_AFTER = 3;
 const COOLDOWN_MS = 60_000;
-const TOKENS_MAX = 10_000_000;
 const POLICY_KEYS: ReadonlySet<string> = new Set([
   "on",
   "tool",
@@ -197,7 +204,9 @@ export function parseJudgeFile(raw: string | undefined): JudgeFile {
   if (parsed.policies !== undefined && !isObj(parsed.policies))
     throw new Error("judge.json: policies must be an object keyed by policy name");
   const tool = parsed.tool === undefined ? undefined : parseToolRails(parsed.tool);
-  if (!parsed.policies) return { version: 1, policies: [], ...(tool ? { tool } : {}) };
+  const provider = parsed.provider === undefined ? undefined : parseProviderSpec(parsed.provider);
+  const extra = { ...(tool ? { tool } : {}), ...(provider ? { provider } : {}) };
+  if (!parsed.policies) return { version: 1, policies: [], ...extra };
   const policies: JudgePolicy[] = [];
   const tools = new Set<string>();
   for (const [name, v] of Object.entries(parsed.policies)) {
@@ -220,7 +229,22 @@ export function parseJudgeFile(raw: string | undefined): JudgeFile {
         `judge.json: policies.${p.name}: require.default "${p.require.default}" must be a promoted recipe`,
       );
   }
-  return { version: 1, policies, ...(tool ? { tool } : {}) };
+  return { version: 1, policies, ...extra };
+}
+
+function parseProviderSpec(v: unknown): JudgeProviderSpec {
+  const bad = (m: string) => new Error(`judge.json: provider: ${m}`);
+  if (!isObj(v)) throw bad("must be an object");
+  for (const k of Object.keys(v))
+    if (k !== "kind" && k !== "model") throw bad(`unknown key "${k}"`);
+  if (v.kind === "typesafe") {
+    if (v.model !== undefined) throw bad("typesafe takes its model from DELTA_JUDGE_MODEL");
+    return { kind: "typesafe" };
+  }
+  if (v.kind !== "chat") throw bad('kind must be "typesafe" or "chat"');
+  if (v.model !== undefined && (typeof v.model !== "string" || !/^[\w./:-]{1,128}$/.test(v.model)))
+    throw bad("model must be a model slug");
+  return { kind: "chat", ...(typeof v.model === "string" ? { model: v.model } : {}) };
 }
 
 /** Does this call fall under the policy's requirement? Decided on trusted request arguments only. */
@@ -815,108 +839,6 @@ export function tagResult(
 
 // --- the wire ---
 
-export type JudgeResult =
-  | {
-      ok: true;
-      answers: Record<string, unknown>;
-      inputTokens: number;
-      model: string;
-      /** The response named the configured model. False = an alias moved or an echo. */
-      modelMatched: boolean;
-      latencyMs: number;
-    }
-  | {
-      ok: false;
-      error: string;
-      class: ProviderErrorClass | "timeout";
-      status?: number;
-      latencyMs: number;
-    };
-
-export type JudgeClient = (
-  state: unknown,
-  questions: Record<string, unknown>,
-  signal?: AbortSignal,
-) => Promise<JudgeResult>;
-
-export type JudgeClientConfig = {
-  url: string;
-  key: string;
-  model: string;
-  timeoutMs: number;
-  /** Test seam; defaults to the global fetch. */
-  fetch?: typeof fetch;
-};
-
-/** One HTTP client, no SDK: the request is three fields. The key rides ONLY the Authorization
- * header of this request; it is never on the state, an event, or a file. Provider-authored text
- * (an error body) is scrubbed, the model id must be a plain identifier, usage must be a finite
- * bounded count: an echoing or hostile endpoint can neither leak nor poison anything. */
-export function makeJudgeClient(cfg: JudgeClientConfig): JudgeClient {
-  const f = cfg.fetch ?? fetch;
-  return async (state, questions, signal) => {
-    const t0 = performance.now();
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), cfg.timeoutMs);
-    const onAbort = () => ac.abort();
-    if (signal?.aborted) ac.abort();
-    signal?.addEventListener("abort", onAbort, { once: true });
-    const took = () => Math.round(performance.now() - t0);
-    const fail = (
-      error: string,
-      cls: ProviderErrorClass | "timeout",
-      status?: number,
-    ): JudgeResult => ({
-      ok: false,
-      error: scrubText(error).slice(0, 200),
-      class: cls,
-      ...(status ? { status } : {}),
-      latencyMs: took(),
-    });
-    try {
-      const res = await f(cfg.url, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${cfg.key}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ state, model: cfg.model, questions }),
-        signal: ac.signal,
-      });
-      const text = await res.text();
-      if (!res.ok) return fail(text, providerErrorClass(res.status, text), res.status);
-      let body: { model?: unknown; answers?: unknown; usage?: { input_tokens?: unknown } };
-      try {
-        body = JSON.parse(text);
-      } catch {
-        return fail("judge returned non-JSON", "request", res.status);
-      }
-      if (!isObj(body) || !isObj(body.answers))
-        return fail("judge returned no answers", "request", res.status);
-      const raw = body.usage?.input_tokens;
-      const inputTokens =
-        typeof raw === "number" && Number.isFinite(raw) && raw >= 0 && raw <= TOKENS_MAX ? raw : 0;
-      return {
-        ok: true,
-        answers: body.answers,
-        inputTokens,
-        // Provider-authored text is never exported as metadata, even identifier-shaped: an
-        // echoing endpoint could put the key there. The configured id is the record; whether
-        // the answering id matched it is a boolean.
-        model: cfg.model,
-        modelMatched: body.model === cfg.model,
-        latencyMs: took(),
-      };
-    } catch (e) {
-      const aborted = ac.signal.aborted;
-      return fail(
-        aborted ? `aborted after ${took()}ms` : String(e),
-        aborted ? "timeout" : "transient",
-      );
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-    }
-  };
-}
-
 // --- state assembly ---
 
 /** Resolve `a.b[2].c` on parsed JSON. Own properties only; never prototype segments (isPath). */
@@ -1118,7 +1040,7 @@ export function outboundChars(
   let chars = 0;
   for (let i = 0; i < rows.length; i += policy.batch) {
     const req = buildRequest(policy, ask, rows.slice(i, i + policy.batch));
-    chars += JSON.stringify(req.state).length + JSON.stringify(req.questions).length;
+    chars += JSON.stringify(req).length;
   }
   return chars;
 }
@@ -1147,21 +1069,19 @@ export function liveRows(
 /** The question id the engine generates per row: `<question>__<row index in batch>`. */
 export const qid = (name: string, j: number) => `${name}__${j}`;
 
-/** Build one request's state + questions for a batch of rows. `row` in an instruction becomes
- * `rows[j]`. Every leaf was scrubbed in projection; the ask is scrubbed here. */
+/** Build one batch for a slice of rows: projected rows, the scrubbed ask, and every question
+ * bound to each row (`row` in an instruction becomes `rows[j]`). */
 export function buildRequest(
   policy: JudgePolicy,
   ask: string,
   rows: Record<string, unknown>[],
-): { state: unknown; questions: Record<string, unknown> } {
-  const state = { ask: scrubText(ask), rows: rows.map((r) => projectRow(r, policy.row_fields)) };
-  const questions: Record<string, unknown> = {};
+): JudgeBatch {
+  const questions: Record<string, JudgeQuestion> = {};
   for (let j = 0; j < rows.length; j++)
     for (const [qn, q] of Object.entries(policy.questions))
       questions[qid(qn, j)] = {
-        type: "noul",
-        // `row` and `row.<field>` bind to this batch row; the text is scrubbed like every
-        // other string that leaves the box (questions can be agent-authored via the tool).
+        // The text is scrubbed like every other string that leaves the box (questions can be
+        // agent-authored via the tool).
         instructions: bindRow(scrubText(q.instructions), j),
         ...(q.criteria
           ? {
@@ -1174,25 +1094,18 @@ export function buildRequest(
             }
           : {}),
       };
-  return { state, questions };
-}
-
-/** A valid Noul answer for an id: `{type:"noul", noul: finite in [0,1]}`; anything else abstains. */
-export function noulOf(answers: Record<string, unknown>, id: string): number | undefined {
-  const a = answers[id];
-  if (!isObj(a) || a.type !== "noul" || typeof a.noul !== "number" || !Number.isFinite(a.noul))
-    return undefined;
-  return a.noul >= 0 && a.noul <= 1 ? a.noul : undefined;
+  return {
+    ask: scrubText(ask),
+    rows: rows.map((r) => projectRow(r, policy.row_fields)),
+    questions,
+  };
 }
 
 // --- the lane ---
 
 export type JudgeLaneConfig = {
   policies: JudgePolicy[];
-  client: JudgeClient;
-  /** Finite and non-negative; the config loader guarantees it, the lane clamps anyway. */
-  pricePerMtok: number;
-  model: string;
+  provider: JudgeProvider;
   now?: () => number;
 };
 
@@ -1244,15 +1157,20 @@ export class JudgeLane {
   private failures = 0;
   private cooldownUntil = 0;
   private readonly cfg: JudgeLaneConfig;
-  /** The pinned judge model, stamped into recipes as provenance. */
+  /** The configured judge model, stamped into recipes as provenance. */
   get model(): string {
-    return this.cfg.model;
+    return this.cfg.provider.model;
+  }
+  get provider(): JudgeProvider["kind"] {
+    return this.cfg.provider.kind;
+  }
+  /** What a request of this many outbound chars may cost, for the reservation. */
+  estimateUsd(chars: number, questions: number): number {
+    const v = this.cfg.provider.estimateUsd(chars, questions);
+    return Number.isFinite(v) && v > 0 ? v : 0;
   }
   constructor(cfg: JudgeLaneConfig) {
-    this.cfg =
-      Number.isFinite(cfg.pricePerMtok) && cfg.pricePerMtok >= 0
-        ? cfg
-        : { ...cfg, pricePerMtok: 0 };
+    this.cfg = cfg;
     this.policies = cfg.policies;
   }
 
@@ -1348,7 +1266,7 @@ export class JudgeLane {
       charged_usd: 0,
       input_tokens: 0,
       latency_ms: 0,
-      model: this.cfg.model,
+      model: this.cfg.provider.model,
     };
     if (this.now() < this.cooldownUntil) return { ...d, skipped: "cooldown" };
     const ask = resolveThreadAsk(policy.ask, input.runInput, input.priorInputs ?? []);
@@ -1421,7 +1339,7 @@ export class JudgeLane {
           continue;
         }
         let r: JudgeResult | undefined;
-        let req: ReturnType<typeof buildRequest> = { state: null, questions: {} };
+        let req: JudgeBatch = { ask: "", rows: [], questions: {} };
         try {
           const after = halted();
           if (after) abstain(slice.length, after);
@@ -1429,7 +1347,7 @@ export class JudgeLane {
             // Projection or the client can throw on a pathological row (a stringify past the
             // stack, a broken fetch implementation); that batch abstains, the loop goes on.
             req = buildRequest(policy, ask, slice);
-            r = await this.cfg.client(req.state, req.questions, ac.signal);
+            r = await this.cfg.provider.client(req, ac.signal);
           }
         } catch {
           abstain(slice.length, "shape");
@@ -1449,13 +1367,15 @@ export class JudgeLane {
             // Dispatched and failed after the fact: the provider may have billed the input.
             // Charge a conservative estimate so an outage cannot become free judging.
             if (r.class === "timeout" || r.class === "transient")
-              d.charged_usd +=
-                ((JSON.stringify(req.state).length + JSON.stringify(req.questions).length) / 3) *
-                (this.cfg.pricePerMtok / 1e6);
+              d.charged_usd += this.estimateUsd(
+                JSON.stringify(req).length,
+                Object.keys(req.questions).length,
+              );
           }
           emit({
             policy: policy.name,
             mode: policy.mode,
+            provider: this.cfg.provider.kind,
             rows: slice.length,
             latency_ms: r.latencyMs,
             status: "error",
@@ -1466,7 +1386,7 @@ export class JudgeLane {
           continue;
         }
         this.failures = 0;
-        const cost = (r.inputTokens * this.cfg.pricePerMtok) / 1e6;
+        const cost = Number.isFinite(r.costUsd) && r.costUsd > 0 ? r.costUsd : 0;
         d.cost_usd += cost;
         d.charged_usd += cost;
         d.input_tokens += r.inputTokens;
@@ -1474,6 +1394,7 @@ export class JudgeLane {
         emit({
           policy: policy.name,
           mode: policy.mode,
+          provider: this.cfg.provider.kind,
           rows: slice.length,
           latency_ms: r.latencyMs,
           status: "ok",
@@ -1486,7 +1407,7 @@ export class JudgeLane {
           const scores: Record<string, number> = {};
           let complete = true;
           for (const qn of Object.keys(policy.questions)) {
-            const p = noulOf(r.answers, qid(qn, j));
+            const p = r.scores[qid(qn, j)];
             if (p === undefined) {
               complete = false;
               break;
