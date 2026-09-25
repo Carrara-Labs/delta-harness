@@ -93,6 +93,7 @@ class HttpTransport implements Transport {
           out[k.toLowerCase()] = expandRefs(v, this.vault ?? null);
         }
     }
+    delete out.connection; // a configured keep-alive would put the socket back in the pool
     return out;
   }
 
@@ -104,12 +105,18 @@ class HttpTransport implements Transport {
   ): Promise<unknown> {
     const id = ++this.id;
     const body = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+    // A fresh socket per request (Bun reads `keepalive: false` as "do not pool"). A lane resumed
+    // from a suspend can hold a pooled socket whose peer closed while it slept (Railway's edge
+    // closes idle ones at 60 s); a request on it vanishes until the timeout, and bypassing the
+    // pool once does not evict it. A socket never pooled cannot go stale: ~15 ms a call. The
+    // provider wire keeps its pool behind the wire-suspect window (provider.ts).
     const send = async () =>
       fetch(this.url, {
         method: "POST",
         headers: await this.buildHeaders(extraHeaders),
         body,
         signal: AbortSignal.timeout(timeoutMs),
+        keepalive: false,
       });
     let res = await send();
     // The agent credential's access token expired (401): rotate ONCE and retry.
@@ -145,6 +152,7 @@ class HttpTransport implements Transport {
       headers: await this.buildHeaders(),
       body: JSON.stringify({ jsonrpc: "2.0", method, params }), // no id = notification
       signal: AbortSignal.timeout(10_000),
+      keepalive: false,
     }).catch(() => {}); // best-effort; a server that ignores notifications is fine
   }
 
