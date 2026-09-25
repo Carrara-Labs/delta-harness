@@ -93,6 +93,7 @@ class HttpTransport implements Transport {
           out[k.toLowerCase()] = expandRefs(v, this.vault ?? null);
         }
     }
+    delete out.connection; // a configured keep-alive would put the socket back in the pool
     return out;
   }
 

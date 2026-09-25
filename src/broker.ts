@@ -108,6 +108,7 @@ export class BrokerCredential implements Credential {
     const res = await this.fetchImpl(this.mintUrl, {
       headers: this.mintAuth ? { authorization: `Bearer ${this.mintAuth}` } : {},
       signal: AbortSignal.timeout(15_000),
+      keepalive: false, // fresh socket: see HttpTransport.request in mcp.ts
     });
     if (res.status === 409) throw new NoServableToken();
     if (!res.ok) {

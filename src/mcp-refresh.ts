@@ -85,6 +85,7 @@ export class RefreshingMcpCredential implements RefreshingCredential {
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: form.toString(),
       signal: AbortSignal.timeout(15_000),
+      keepalive: false, // fresh socket: see HttpTransport.request in mcp.ts
     });
     if (!res.ok) {
       const body = await res.text().catch(() => "");
