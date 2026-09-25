@@ -176,6 +176,7 @@ export class Exporter {
           },
           body: ndjson,
           signal: AbortSignal.timeout(15_000),
+          keepalive: false, // fresh socket: see HttpTransport.request in mcp.ts
         });
         ok = res.ok;
       } catch {

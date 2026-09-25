@@ -317,6 +317,7 @@ export function builtinTools(
         return "[tool error] web_search is not configured — no EXA_API_KEY in the environment or the vault";
       const res = await fetch("https://api.exa.ai/search", {
         method: "POST",
+        keepalive: false, // fresh socket: see HttpTransport.request in mcp.ts
         headers: { "x-api-key": exaKey, "content-type": "application/json" },
         body: JSON.stringify({
           query: String(args.query),
@@ -368,6 +369,7 @@ export function builtinTools(
       for (let redirects = 0; ; redirects++) {
         res = await fetch(url, {
           redirect: "manual",
+          keepalive: false, // fresh socket: see HttpTransport.request in mcp.ts
           headers: { "user-agent": `delta/${HARNESS_VERSION}` },
           signal,
         });
@@ -1094,6 +1096,7 @@ export function builtinTools(
     const cp = (path: string, init: RequestInit, owner?: string | null): Promise<Response> =>
       fetch(`${cfg.controlUrl}${path}`, {
         ...init,
+        keepalive: false, // fresh socket: see HttpTransport.request in mcp.ts
         headers: {
           authorization: `Bearer ${cfg.controlToken}`,
           "content-type": "application/json",
