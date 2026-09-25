@@ -96,11 +96,27 @@ const kindLabel: Record<Kind, string> = {
 // exactly. Update this alongside the root CHANGELOG.md when a release ships.
 const releases: Release[] = [
   {
+    version: "0.2.19",
+    date: "September 25, 2026",
+    iso: "2026-09-25",
+    tagline: "Fresh sockets after a suspend.",
+    latest: true,
+    note: "One fix: a lane woken from a suspend no longer hangs on sockets that died while it slept. A pooled socket whose peer closed during the suspend swallowed the request until its timeout, and bypassing the pool once does not evict it, so every request except the model provider's now opens a fresh socket. No schema migration; reversible to 0.2.18 or 0.2.17.",
+    groups: [
+      {
+        kind: "fixed",
+        items: [
+          "**Every non-provider request opens a fresh socket.** MCP requests and notifications, the MCP OAuth token refresh, the telemetry exporter, the subscription broker's token mint, `web_search`, `web_fetch` and the control-plane calls no longer reuse pooled connections. Model-provider calls keep their pool behind the 0.2.5 resume window. Caveat: one TLS handshake per MCP call (about 15 ms measured).",
+          "**A configured `Connection` header on an MCP server is dropped**, so it cannot put the socket back in the pool.",
+        ],
+      },
+    ],
+  },
+  {
     version: "0.2.18",
     date: "September 17, 2026",
     iso: "2026-09-17",
     tagline: "Astra, and the cache marks that had nowhere to ride.",
-    latest: true,
     note: "GPT-6 Astra as a first-class model on both OpenAI surfaces, and the defect found on the way: since 0.2.16 the rolling cache marks on the Responses wire could only ride user messages, and an agentic run is one user message followed by tool calls, so on the fleet's real shape they vanished and every GPT-5.6+ lane on api.openai.com re-wrote its history on every turn. Three release candidates on the Aperture Quick Search bench found it (Astra at three times Sol's cost with the hit rate decaying from 34% to 18%, then cached tokens pinned at exactly the first message) and the third fixed it: cached tokens track the previous turn's input to within the 41-token clock line, hit rate 94% at the median. On 25 tasks Astra low finishes at Sol's cost and 25% faster, beats Sol 13 to 8 on a blind judge, and loses to Opus 5 on quality 1 to 20; Astra asks where Opus and Sol assume. No schema migration; reversible to 0.2.17.",
     groups: [
       {

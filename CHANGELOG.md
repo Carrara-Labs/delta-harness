@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.2.19] - 2026-09-25
+
+One fix: a lane woken from a suspend no longer hangs on sockets that died while it slept. No
+schema migration; reversible to 0.2.18 or 0.2.17 by swapping the image back.
+
+### Fixed
+- **Every non-provider request opens a fresh socket.** MCP requests and notifications, the MCP
+  OAuth token refresh, the telemetry exporter, the subscription broker's token mint, `web_search`,
+  `web_fetch` and the control-plane calls no longer reuse pooled connections. A pooled socket
+  whose peer closed while the machine was suspended swallowed the request until its timeout (60 s
+  for an MCP tool call, 15 s for the exporter and token calls), and bypassing the pool once does
+  not evict it. Model-provider calls keep their pool behind the 0.2.5 resume window. Caveat: one
+  TLS handshake per MCP call (about 15 ms measured).
+- **A configured `Connection` header on an MCP server is dropped**, so it cannot put the socket
+  back in the pool.
+
 ## [0.2.18] - 2026-09-17
 
 GPT-6 Astra as a first-class model on both OpenAI surfaces, and the cache defect found on the way:

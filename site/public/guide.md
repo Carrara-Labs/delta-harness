@@ -1745,7 +1745,7 @@ curl -sS http://127.0.0.1:8080/healthz
 ```
 
 ```json
-{"ok":true,"version":"0.2.18","build":"optional-commit"}
+{"ok":true,"version":"0.2.19","build":"optional-commit"}
 ```
 
 `build` appears only when `DELTA_BUILD` is set. This endpoint does not test the model, MCP servers, telemetry, or other dependencies. It is liveness and version metadata, not readiness.
@@ -1993,6 +1993,8 @@ Before a production upgrade:
 7. monitor resumed runs and promotion failures
 
 There is no automatic pre-migration snapshot. A rollback after a schema-changing release may require restoring the pre-upgrade database together with a compatible workspace snapshot.
+
+**Upgrading to 0.2.19.** No migration and no configuration change; reversible by swapping the image back. Every outbound request except the model provider's (MCP, token refreshes, the exporter, web search and fetch, the control plane) now opens a fresh socket, so a lane woken from a suspend no longer hangs on a connection that died while it slept. Expect one TLS handshake per MCP call.
 
 **Upgrading to 0.2.18.** No migration and no configuration change; reversible to 0.2.17 by swapping the image back. Two things change on upgrade day for a GPT-5.6 or GPT-6 lane on `api.openai.com` only: tool outputs are rendered as `input_text` block arrays so the rolling cache marks have a carrier (a thread that started on 0.2.17 pays one cache miss on its next call, then reads), and `model.call` gains `gen_ai.usage.cache_write_tokens`. Sol lanes on any backend see the refreshed price ($4 / $20 / $0.40 per 1M). Astra lanes are metered at the long-context tier above 272k input tokens. Every other lane sends request bytes identical to 0.2.17. Operator page: `docs/upgrade-0.2.18.md`.
 
