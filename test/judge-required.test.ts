@@ -2,7 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { JudgeLane, parseJudgeFile, requireApplies, withRequiredJudge } from "../src/judge";
+import {
+  JudgeLane,
+  parseJudgeFile,
+  policyApplies,
+  requireApplies,
+  withRequiredJudge,
+} from "../src/judge";
 import type { JudgeResult } from "../src/judge-providers";
 import { fsRecipeStore, recipeHash } from "../src/judge-recipes";
 import { parsePerCallJudgment, validateRequiredDefaults } from "../src/judge-tool";
@@ -54,6 +60,19 @@ const FILE = (over: Record<string, unknown> = {}) => ({
 });
 
 describe("require: the rule", () => {
+  test("a policy `when` scopes the rule: a call outside it is neither judged nor required", () => {
+    const p = parseJudgeFile(
+      JSON.stringify(FILE({ when: { arg: "operation", matches: ["nlp-search/run"] } })),
+    ).policies[0]!;
+    expect(policyApplies(p, { operation: "people-search" })).toBe(false);
+    expect(requireApplies(p, { operation: "people-search" })).toBe(false);
+    expect(requireApplies(p, { operation: "nlp-search/run" })).toBe(true);
+    expect(policyApplies({}, { anything: 1 })).toBe(true);
+    expect(() => parseJudgeFile(JSON.stringify(FILE({ when: { arg: "operation" } })))).toThrow(
+      "when must be {arg: <name>, matches: [non-empty strings]}",
+    );
+  });
+
   test("parses; needs mode tag, an enabled tool section and a promoted default; applies on trusted arguments only", () => {
     const f = parseJudgeFile(JSON.stringify(FILE()));
     const p = f.policies[0]!;

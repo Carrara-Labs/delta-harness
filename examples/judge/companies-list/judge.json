@@ -9,46 +9,24 @@
         "path": "output.kind",
         "is": "company"
       },
-      "row_fields": [
-        "name",
-        "industry",
-        "headcount",
-        "founded",
-        "description"
-      ],
+      "row_fields": ["name", "industry", "headcount", "founded", "description"],
       "ask": {
         "literal": "Series A to C software companies in Europe with 50 to 500 employees that sell to hospitals."
       },
       "derive": {
         "age_months": {
-          "months_between": [
-            "founded",
-            "now"
-          ]
+          "months_between": ["founded", "now"]
         }
       },
       "checks": {
         "size_ok": {
-          "gte": [
-            "headcount",
-            50
-          ]
+          "gte": ["headcount", 50]
         },
         "size_cap": {
-          "lte": [
-            "headcount",
-            500
-          ]
+          "lte": ["headcount", 500]
         },
         "software": {
-          "in": [
-            "industry",
-            [
-              "software",
-              "saas",
-              "healthtech"
-            ]
-          ]
+          "in": ["industry", ["software", "saas", "healthtech"]]
         }
       },
       "questions": {

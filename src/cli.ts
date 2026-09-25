@@ -392,7 +392,7 @@ Requester (when provided): {{request.city}}, {{request.country}} · IP {{request
 /** `delta judge test <fixture.json>`: with no network, print what the judge lane would do for one
  * tool result under the current `judge.json`: the matched policy, the ask as the judge would read
  * it (thread included), the rows it resolved, the exact first request that would leave the box,
- * and the whole-result size and reserve. Fixture: `{tool, input, prior_inputs?, result, judge?}`
+ * and the whole-result size and reserve. Fixture: `{tool, args?, input, prior_inputs?, result, judge?}`
  * where `result` and `judge` are a value or a path; `judge` falls back to `DELTA_JUDGE_JSON_B64`,
  * then `./judge.json`. Every string is scrubbed like on the daemon (the key, when set, is
  * registered first). Nothing is charged, nothing is sent. */
@@ -404,6 +404,7 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
     outboundChars,
     estimateOutbound,
     parseJudgeFile,
+    policyApplies,
     policyFor,
     resolveRows,
     resolveThreadAsk,
@@ -490,6 +491,15 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
       return 0;
     }
     out.policy = policy.name;
+    const args = (typeof fx.args === "object" && fx.args !== null ? fx.args : {}) as Record<
+      string,
+      unknown
+    >;
+    if (!policyApplies(policy, args)) {
+      out.scope = `out (when: ${policy.when?.arg} = ${JSON.stringify(getPath(args, policy.when?.arg ?? "") ?? null)}, the policy judges ${JSON.stringify(policy.when?.matches)}): nothing would be judged`;
+      print(out);
+      return 0;
+    }
     const prior = Array.isArray(fx.prior_inputs) ? fx.prior_inputs.map(String) : [];
     const ask = resolveThreadAsk(
       policy.ask,

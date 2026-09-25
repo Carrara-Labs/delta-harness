@@ -1325,6 +1325,45 @@ describe("run-loop integration", () => {
     expect(ev[1]?.data).toMatchObject({ tag_matched: 1, tag_rejected: 1, tag_unknown: 0 });
   });
 
+  test("when: only calls whose argument matches are judged; the rest reach the model untouched", async () => {
+    const ws = mkdtempSync(join(tmpdir(), "delta-judge-when-"));
+    let turn = 0;
+    const seen: string[] = [];
+    const chat = async (req: { messages: { role: string; content?: string }[] }) => {
+      const tools = req.messages.filter((m) => m.role === "tool");
+      if (tools.length) seen.push(String(tools[tools.length - 1]?.content));
+      turn++;
+      if (turn === 1) return toolCallResult("search", { endpoint: "company-search" }, "call_w1");
+      if (turn === 2) return toolCallResult("search", { endpoint: "people-search" }, "call_w2");
+      return textResult("done");
+    };
+    const { client, calls } = fakeClient((r) => (String(r.headline).startsWith("PM") ? 0.8 : 0.2));
+    const judge = new JudgeLane({
+      policies: [
+        {
+          ...policy1(),
+          mode: "tag" as const,
+          when: { arg: "endpoint", matches: ["people-search"] },
+        },
+      ],
+      provider: fakeProvider(client, 1_000, "m"),
+    });
+    const deps = makeDeps(chat as never, new Map([["search", search(payload)]]), {
+      workspace: ws,
+      judge,
+    });
+    const queue = new Queue(deps);
+    const done = await queue.wait(queue.enqueue({ input: "QUESTION: find PMs in Paris" }).id);
+    expect(done.status).toBe("done");
+    expect(seen[0]).toBe(payload); // company-search: byte-identical, never judged
+    expect(seen[1]?.startsWith('{"_judge":')).toBe(true); // people-search: tagged
+    expect(calls).toHaveLength(1);
+    const decisions = deps.db
+      .query("SELECT data FROM events WHERE run_id = ? AND type = 'judge.decision'")
+      .all(done.id) as { data: string }[];
+    expect(decisions.map((d) => JSON.parse(d.data).call_id)).toEqual(["call_w2"]);
+  });
+
   test("a replayed journal row (crash after execution) is never re-judged; an unmatched tool is never judged", async () => {
     const ws = mkdtempSync(join(tmpdir(), "delta-judge-run2-"));
     let turn = 0;

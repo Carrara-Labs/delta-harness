@@ -200,3 +200,7 @@ What differs from the draft above, and why.
   block. A required judgment inherits no optional block from the base policy.
 - **Telemetry.** `judge.call` carries `provider`; `judge.decision` carries `filtered`,
   `filter_reason`, `removed` beside the `tag_*` counts.
+- **Scope by operation (2026-09-25).** A policy may carry `when: {arg, matches}` (the shape of
+  `require.when`): only calls whose argument matches are judged or can require a judgment. It
+  lets a lane judge a tool whose producer declares no row kind (Aperture's prod Fiber gateway sets
+  no `_rows_kind`), keyed on the operation the caller asked for.

@@ -1,5 +1,11 @@
 {
   "tool": "people_search",
+  "args": {
+    "operation": "people-search",
+    "body": {
+      "pageSize": 50
+    }
+  },
   "judge": "examples/judge/shelf-required/judge.json",
   "input": "ASK: Current SDRs at software companies in New York, at most 12 months in role.\n---",
   "result": {
@@ -13,9 +19,7 @@
           "current_job": {
             "start": "2026-03"
           },
-          "skills": [
-            "Outreach"
-          ]
+          "skills": ["Outreach"]
         },
         {
           "id": "p2",

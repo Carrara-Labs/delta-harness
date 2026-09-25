@@ -9,12 +9,7 @@
       "on": "tool.result",
       "tool": "news_search",
       "rows": "results",
-      "row_fields": [
-        "title",
-        "summary",
-        "source",
-        "published"
-      ],
+      "row_fields": ["title", "summary", "source", "published"],
       "ask": {
         "from": "run.input",
         "after": "BRIEF:",
@@ -22,18 +17,12 @@
       },
       "derive": {
         "age_days": {
-          "days_between": [
-            "published",
-            "now"
-          ]
+          "days_between": ["published", "now"]
         }
       },
       "checks": {
         "fresh": {
-          "lte": [
-            "age_days",
-            45
-          ]
+          "lte": ["age_days", 45]
         }
       },
       "questions": {

@@ -38,6 +38,12 @@ bun src/index.ts judge test examples/judge/tickets-triage/fixture.json
 }
 ```
 
+One tool, several operations (people on some, companies or counts on others): `"when": {"arg":
+"endpoint", "matches": ["people-search"]}` judges only the calls whose argument (a dot path into
+the call's arguments) is one of the values; every other call reaches the agent untouched and no
+`require` rule applies to it. `kind` is the same gate from the result's side, for a producer that
+declares what each page holds.
+
 Then a provider (section 3) and the lane is on. `delta judge test <fixture.json>` shows what
 would leave the box for one saved result, priced, with no request made, plus the derived values
 and check states per row.

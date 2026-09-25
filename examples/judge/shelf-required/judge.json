@@ -3,13 +3,7 @@
   "tool": {
     "enabled": true,
     "fields": {
-      "people_search": [
-        "title",
-        "company",
-        "location",
-        "current_job.start",
-        "skills"
-      ]
+      "people_search": ["title", "company", "location", "current_job.start", "skills"]
     },
     "budget": {
       "max_questions": 6,
@@ -33,14 +27,9 @@
     "people": {
       "on": "tool.result",
       "tool": "people_search",
+      "when": { "arg": "operation", "matches": ["people-search", "nlp-search"] },
       "rows": "output.data",
-      "row_fields": [
-        "title",
-        "company",
-        "location",
-        "current_job.start",
-        "skills"
-      ],
+      "row_fields": ["title", "company", "location", "current_job.start", "skills"],
       "ask": {
         "from": "run.input",
         "after": "ASK:",
@@ -58,10 +47,7 @@
       "require": {
         "when": {
           "arg": "operation",
-          "matches": [
-            "people-search",
-            "nlp-search"
-          ]
+          "matches": ["people-search", "nlp-search"]
         },
         "unless": {
           "arg": "body.pageSize",

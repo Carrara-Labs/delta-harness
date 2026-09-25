@@ -3,18 +3,10 @@
   "name": "fits",
   "purpose": "generic fit to the ask on role, company type and location, with tenure in months on the row",
   "definition": {
-    "judge_fields": [
-      "title",
-      "company",
-      "location",
-      "current_job.start"
-    ],
+    "judge_fields": ["title", "company", "location", "current_job.start"],
     "derive": {
       "tenure_months": {
-        "months_between": [
-          "current_job.start",
-          "now"
-        ]
+        "months_between": ["current_job.start", "now"]
       }
     },
     "questions": {

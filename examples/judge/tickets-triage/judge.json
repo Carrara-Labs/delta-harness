@@ -5,21 +5,13 @@
       "on": "tool.result",
       "tool": "list_tickets",
       "rows": "tickets",
-      "row_fields": [
-        "subject",
-        "body",
-        "plan",
-        "created_at"
-      ],
+      "row_fields": ["subject", "body", "plan", "created_at"],
       "ask": {
         "literal": "Billing or payment problems that have waited three days or more."
       },
       "derive": {
         "age_days": {
-          "days_between": [
-            "created_at",
-            "now"
-          ]
+          "days_between": ["created_at", "now"]
         },
         "body_chars": {
           "len": "body"
@@ -27,10 +19,7 @@
       },
       "checks": {
         "waited": {
-          "gte": [
-            "age_days",
-            3
-          ]
+          "gte": ["age_days", 3]
         }
       },
       "questions": {

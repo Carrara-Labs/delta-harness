@@ -5,40 +5,21 @@
       "on": "tool.result",
       "tool": "expense_lines",
       "rows": "lines",
-      "row_fields": [
-        "amount",
-        "receipt_url",
-        "category",
-        "date"
-      ],
+      "row_fields": ["amount", "receipt_url", "category", "date"],
       "checks": {
         "has_receipt": {
           "exists": "receipt_url"
         },
         "small": {
-          "lte": [
-            "amount",
-            500
-          ]
+          "lte": ["amount", 500]
         },
         "known_category": {
-          "in": [
-            "category",
-            [
-              "travel",
-              "meals",
-              "software",
-              "equipment"
-            ]
-          ]
+          "in": ["category", ["travel", "meals", "software", "equipment"]]
         }
       },
       "questions": {},
       "combine": {
-        "all": [
-          "known_category",
-          "has_receipt"
-        ]
+        "all": ["known_category", "has_receipt"]
       },
       "mode": "tag",
       "max_rows": 500

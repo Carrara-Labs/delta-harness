@@ -5,13 +5,7 @@
       "on": "tool.result",
       "tool": "people_search",
       "rows": "output.data",
-      "row_fields": [
-        "title",
-        "company",
-        "location",
-        "current_job.start",
-        "skills"
-      ],
+      "row_fields": ["title", "company", "location", "current_job.start", "skills"],
       "ask": {
         "from": "run.input",
         "after": "ASK:",
@@ -20,18 +14,12 @@
       },
       "derive": {
         "tenure_months": {
-          "months_between": [
-            "current_job.start",
-            "now"
-          ]
+          "months_between": ["current_job.start", "now"]
         }
       },
       "checks": {
         "tenure_ok": {
-          "lte": [
-            "tenure_months",
-            16
-          ]
+          "lte": ["tenure_months", 16]
         }
       },
       "questions": {

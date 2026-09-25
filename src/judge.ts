@@ -56,8 +56,11 @@ export const THREAD_ASK_MAX = 8;
 /** The combined ask when earlier turns ride along; the per-turn cap stays ASK_CHARS. */
 export const THREAD_ASK_CHARS = 6_000;
 
+/** A call argument (a dot path into the call's arguments) and the values that select it. */
+export type ArgMatch = { arg: string; matches: string[] };
+
 export type RequireRule = {
-  when: { arg: string; matches: string[] };
+  when: ArgMatch;
   /** A trusted request argument at or under which the fetch is exempt (a small lookup). */
   unless?: { arg: string; lte: number };
   arg: string;
@@ -74,6 +77,11 @@ export type JudgePolicy = {
   on: "tool.result";
   /** Exact tool name. One policy per tool. */
   tool: string;
+  /** Optional scope: only calls whose argument at `when.arg` is one of `when.matches` are judged
+   * (and only they can require a judgment). One tool can return people on some operations and
+   * companies or counts on others; this keys the policy on the operation the caller asked for,
+   * with nothing asked of the producer. */
+  when?: ArgMatch;
   /** Dot paths (with `[i]` indices) into the parsed JSON result; the first that resolves to a
    * non-empty array is the row list. Several because one tool can answer in several shapes
    * (Aperture: `output.data` for people-search, `output.results.people` for nlp-search). */
@@ -194,6 +202,7 @@ const COOLDOWN_MS = 60_000;
 const POLICY_KEYS: ReadonlySet<string> = new Set([
   "on",
   "tool",
+  "when",
   "rows",
   "columns",
   "bulk",
@@ -273,15 +282,26 @@ function parseProviderSpec(v: unknown): JudgeProviderSpec {
 }
 
 /** Does this call fall under the policy's requirement? Decided on trusted request arguments only. */
+/** Dot paths into the arguments (`endpoint`, `body.pageSize`), own properties only. */
+const argIn = (args: Record<string, unknown>, w: ArgMatch): boolean => {
+  const v = getPath(args, w.arg);
+  return typeof v === "string" && w.matches.includes(v);
+};
+
+/** Whether this call is in the policy's scope (`when`); a policy without one judges every call. */
+export function policyApplies(
+  policy: Pick<JudgePolicy, "when">,
+  args: Record<string, unknown>,
+): boolean {
+  return !policy.when || argIn(args, policy.when);
+}
+
 export function requireApplies(
-  policy: Pick<JudgePolicy, "require">,
+  policy: Pick<JudgePolicy, "require" | "when">,
   args: Record<string, unknown>,
 ): boolean {
   const r = policy.require;
-  if (!r) return false;
-  // Dot paths into the arguments (`endpoint`, `body.pageSize`), own properties only.
-  const v = getPath(args, r.when.arg);
-  if (typeof v !== "string" || !r.when.matches.includes(v)) return false;
+  if (!r || !policyApplies(policy, args) || !argIn(args, r.when)) return false;
   if (r.unless) {
     const n = getPath(args, r.unless.arg);
     if (typeof n === "number" && n <= r.unless.lte) return false;
@@ -546,6 +566,18 @@ const isEmptyObj = (v: unknown) => isObj(v) && Object.keys(v).length === 0;
 const unwrapMatches = (r: unknown): unknown =>
   Array.isArray(r) ? (r.length === 1 ? r[0] : {}) : r;
 
+function parseArgMatch(w: unknown, label: string, at: (m: string) => Error): ArgMatch {
+  if (
+    !isObj(w) ||
+    !isPath(w.arg) ||
+    !Array.isArray(w.matches) ||
+    !w.matches.length ||
+    !w.matches.every((x) => typeof x === "string" && x.length > 0 && x.length <= 128)
+  )
+    throw at(`${label} must be {arg: <name>, matches: [non-empty strings]}`);
+  return { arg: w.arg as string, matches: [...(w.matches as string[])] };
+}
+
 function parsePolicy(name: string, v: unknown): JudgePolicy {
   const at = (msg: string) => new Error(`judge.json: policies.${name}: ${msg}`);
   if (!isObj(v)) throw at("must be an object");
@@ -654,15 +686,7 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     for (const k of Object.keys(r))
       if (!["when", "unless", "arg", "default", "hint"].includes(k))
         throw at(`require: unknown key "${k}"`);
-    const w = r.when;
-    if (
-      !isObj(w) ||
-      !isPath(w.arg) ||
-      !Array.isArray(w.matches) ||
-      !w.matches.length ||
-      !w.matches.every((x) => typeof x === "string" && x.length > 0 && x.length <= 128)
-    )
-      throw at("require.when must be {arg: <name>, matches: [non-empty strings]}");
+    const w = parseArgMatch(r.when, "require.when", at);
     let unless: RequireRule["unless"];
     if (r.unless !== undefined) {
       const u = r.unless;
@@ -679,7 +703,7 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     if (r.hint !== undefined && (typeof r.hint !== "string" || r.hint.length > 400))
       throw at("require.hint must be a string of at most 400 chars");
     require = {
-      when: { arg: w.arg, matches: [...(w.matches as string[])] },
+      when: w,
       ...(unless ? { unless } : {}),
       arg: r.arg,
       default: r.default,
@@ -690,6 +714,7 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     name,
     on: "tool.result",
     tool: v.tool,
+    ...(v.when !== undefined ? { when: parseArgMatch(v.when, "when", at) } : {}),
     rows: rowsPaths as string[],
     ...(typeof v.columns === "string" ? { columns: v.columns } : {}),
     ...(typeof v.bulk === "string" ? { bulk: v.bulk } : {}),

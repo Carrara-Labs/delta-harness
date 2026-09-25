@@ -24,6 +24,7 @@ import {
   type JudgeToolRails,
   kindMatches,
   liveRows,
+  policyApplies,
   requireApplies,
   resolveRows,
   resolveThreadAsk,
@@ -2014,6 +2015,8 @@ async function execCall(
             `reissue valid arguments (use a smaller/chunked payload if they were cut)`,
         );
       const args = parsed.args;
+      // A policy scoped to some operations (`when`) leaves every other call of the tool alone.
+      if (judgePolicy && !policyApplies(judgePolicy, args)) judgePolicy = undefined;
       // Refuse a call that echoes an engine placeholder back at us, BEFORE it executes. Silent
       // acceptance means the tool persists the marker as if it were real content.
       // Gated on the cap: with elision disabled the engine never emits a marker, so no echo is

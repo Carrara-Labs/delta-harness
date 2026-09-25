@@ -13,10 +13,7 @@
           "current_job": {
             "start": "2026-01"
           },
-          "skills": [
-            "Outbound",
-            "Salesforce"
-          ]
+          "skills": ["Outbound", "Salesforce"]
         },
         {
           "id": "p2",
@@ -27,9 +24,7 @@
           "current_job": {
             "start": "2024-11"
           },
-          "skills": [
-            "Cold calling"
-          ]
+          "skills": ["Cold calling"]
         },
         {
           "id": "p3",
@@ -40,9 +35,7 @@
           "current_job": {
             "start": "2021-03"
           },
-          "skills": [
-            "Rust"
-          ]
+          "skills": ["Rust"]
         },
         {
           "id": "p4",
@@ -50,9 +43,7 @@
           "title": "SDR",
           "company": "Harbor Analytics",
           "location": "New York, NY",
-          "skills": [
-            "Outreach"
-          ]
+          "skills": ["Outreach"]
         }
       ],
       "total": 4
