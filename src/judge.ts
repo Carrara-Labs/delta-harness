@@ -679,6 +679,7 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     throw at(`max_rows must be an integer 1..${ROWS_MAX}`);
   if (v.mode !== undefined && v.mode !== "shadow" && !threshold && !checks)
     throw at(`mode ${v.mode} needs a threshold or checks (what counts as a match)`);
+  const when = v.when !== undefined ? parseArgMatch(v.when, "when", at) : undefined;
   let require: RequireRule | undefined;
   if (v.require !== undefined) {
     const r = v.require;
@@ -687,6 +688,9 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
       if (!["when", "unless", "arg", "default", "hint"].includes(k))
         throw at(`require: unknown key "${k}"`);
     const w = parseArgMatch(r.when, "require.when", at);
+    // A judgment required where the policy does not judge would be asked for and ignored.
+    if (when && (w.arg !== when.arg || !w.matches.every((m) => when.matches.includes(m))))
+      throw at("require.when must sit inside the policy's when (same arg, a subset of matches)");
     let unless: RequireRule["unless"];
     if (r.unless !== undefined) {
       const u = r.unless;
@@ -714,7 +718,7 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     name,
     on: "tool.result",
     tool: v.tool,
-    ...(v.when !== undefined ? { when: parseArgMatch(v.when, "when", at) } : {}),
+    ...(when ? { when } : {}),
     rows: rowsPaths as string[],
     ...(typeof v.columns === "string" ? { columns: v.columns } : {}),
     ...(typeof v.bulk === "string" ? { bulk: v.bulk } : {}),

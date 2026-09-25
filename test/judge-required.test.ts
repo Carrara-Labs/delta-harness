@@ -62,11 +62,23 @@ const FILE = (over: Record<string, unknown> = {}) => ({
 describe("require: the rule", () => {
   test("a policy `when` scopes the rule: a call outside it is neither judged nor required", () => {
     const p = parseJudgeFile(
-      JSON.stringify(FILE({ when: { arg: "operation", matches: ["nlp-search/run"] } })),
+      JSON.stringify(
+        FILE({
+          when: { arg: "operation", matches: ["people-search", "nlp-search/run", "people-count"] },
+        }),
+      ),
     ).policies[0]!;
-    expect(policyApplies(p, { operation: "people-search" })).toBe(false);
-    expect(requireApplies(p, { operation: "people-search" })).toBe(false);
+    expect(policyApplies(p, { operation: "company-search" })).toBe(false);
+    expect(requireApplies(p, { operation: "company-search" })).toBe(false);
     expect(requireApplies(p, { operation: "nlp-search/run" })).toBe(true);
+    expect(policyApplies(p, { operation: "people-count" })).toBe(true); // judged, not required
+    expect(requireApplies(p, { operation: "people-count" })).toBe(false);
+    // a judgment required where the policy does not judge would be asked for and ignored
+    expect(() =>
+      parseJudgeFile(
+        JSON.stringify(FILE({ when: { arg: "operation", matches: ["nlp-search/run"] } })),
+      ),
+    ).toThrow("require.when must sit inside the policy's when");
     expect(policyApplies({}, { anything: 1 })).toBe(true);
     expect(() => parseJudgeFile(JSON.stringify(FILE({ when: { arg: "operation" } })))).toThrow(
       "when must be {arg: <name>, matches: [non-empty strings]}",
