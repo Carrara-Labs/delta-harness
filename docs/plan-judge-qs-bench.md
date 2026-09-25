@@ -57,11 +57,15 @@ the row cannot show is not a no"), score cut `reject` below which a row is remov
 ## What goes live
 
 One change against the control: `judge.json` + `DELTA_JUDGE_KEY` / `DELTA_JUDGE_EGRESS=1`.
+In filter mode a row is removed only when it scores below `reject` (0.35, the Stage 0 cut);
+`threshold` (0.5) only splits the kept rows into matched and unknown in the `_judge` block. The
+tool name is the lane's namespaced one (`aperture__fiber_call`); a bare `fiber_call` judges
+nothing.
 No `require` rule, no judge tool, no shelf, nothing the agent must write or read first.
 
 ```json
 "people": {
-  "on": "tool.result", "tool": "fiber_call",
+  "on": "tool.result", "tool": "aperture__fiber_call",
   "when": {"arg": "endpoint", "matches": ["people-search", "nlp-search/run"]},
   "rows": ["payload.output.results.people", "payload.output.data"],
   "row_fields": ["headline", "location", "current_job", "experiences", "skills"],
