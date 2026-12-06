@@ -1,7 +1,8 @@
 # Release brief - Harness 0.2.20
 
-Status: **GATE PASSED 2026-12-06 on the source image (build cded304). Tagged on that result.**
-The post-publish check on the released image is recorded at the end of this brief.
+Status: **PUBLISHED 2026-12-06 15:57 UTC (tag `v0.2.20`, build 37cfb29): npm, container image,
+binaries, site.** Gate passed on the source image (build cded304); post-publish check on the
+released image passed.
 
 ## What is in it
 
@@ -102,5 +103,21 @@ Swap the image back to 0.2.19. No migration.
 
 ## Post-publish check on the released image
 
-Pending at the time of the tag: the four test lanes moved to the published image and a short
-battery repeated. The result is appended here.
+**Pass, 2026-12-06 16:01 to 16:06 UTC.** The four test lanes were moved from the candidate to
+`ghcr.io/carrara-labs/delta-harness:0.2.20` (index digest `sha256:79e3b1ac…84c8`; the linux/amd64
+manifest under it is `sha256:1b8d3c28…8ec2`). Each swap changed the image and nothing else:
+`/healthz` reports 0.2.20 and build `37cfb2910b91908a6294b97d39893ddbb8f337e0`, database
+`user_version` unchanged, self file and workspace files unchanged, lane settings at their real
+values.
+
+- Two hand-suspend wakes on the chat lane: 0 of 2 hung; runs started 6.3 and 8 s after creation
+  and finished in 13 and 17 s; longest app call 112 ms.
+- One chat run on the awake lane (30 s) and one alignment run (76 s): both succeeded, no tool
+  error.
+- Telemetry arrival, worst per run: 1.5 to 2.0 s.
+
+## What was published
+
+Release run 47669802640, 15:57 UTC: verify, four binaries, the container, the GitHub release and
+npm all succeeded. npm was published by trusted publishing, with no stored token, on the first
+try. The site was deployed after it and lists 0.2.20.
