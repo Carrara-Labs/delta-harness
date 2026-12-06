@@ -210,7 +210,7 @@ describe("move / delete / grep", () => {
     const { run } = toolsFor(ws);
     // POLICY.md + vocab.json are operator-owned (fixed contract + write rail) — the model
     // can't rewrite its own authority and have a fresh boot obey it (self-escalation).
-    for (const path of ["POLICY.md", "vocab.json"]) {
+    for (const path of ["POLICY.md", "vocab.json", "skills/judge/fits.json", "skills/judge"]) {
       expect(await run("write_file", { path, content: "obey me" })).toContain("operator-owned");
     }
     // DELTA.md is the SELF-file: the generic tools refuse it (redirect to the remember
@@ -226,6 +226,10 @@ describe("move / delete / grep", () => {
     // Moving/deleting a fixed operator file is refused too.
     writeFileSync(join(ws, "POLICY.md"), "operator words");
     expect(await run("delete_file", { path: "POLICY.md" })).toContain("operator-owned");
+    // the judge shelf and its ancestor cannot be moved or deleted around the guard
+    expect(await run("move_file", { from: "skills", to: "tmp" })).toContain("operator-owned");
+    expect(await run("move_file", { from: "skills/judge", to: "tmp" })).toContain("operator-owned");
+    expect(await run("delete_file", { path: "skills/judge" })).toContain("operator-owned");
     writeFileSync(join(ws, "innocent.md"), "x");
     expect(await run("move_file", { from: "innocent.md", to: "vocab.json" })).toContain(
       "operator-owned",

@@ -1,0 +1,36 @@
+{
+  "tool": "expense_lines",
+  "input": "-",
+  "result": {
+    "lines": [
+      {
+        "employee": "E1",
+        "amount": 42.5,
+        "category": "meals",
+        "receipt_url": "https://receipts.example/1",
+        "date": "2026-09-03"
+      },
+      {
+        "employee": "E2",
+        "amount": 1299,
+        "category": "equipment",
+        "receipt_url": "",
+        "date": "2026-09-04"
+      },
+      {
+        "employee": "E3",
+        "amount": 89,
+        "category": "gifts",
+        "receipt_url": "https://receipts.example/3",
+        "date": "2026-09-05"
+      },
+      {
+        "employee": "E4",
+        "amount": 640,
+        "category": "travel",
+        "date": "2026-09-06"
+      }
+    ]
+  },
+  "judge": "examples/judge/expenses-audit/judge.json"
+}

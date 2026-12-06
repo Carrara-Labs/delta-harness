@@ -1,0 +1,33 @@
+{
+  "tool": "news_search",
+  "input": "BRIEF: How are mid-market logistics companies adopting AI dispatch tools in Europe?\n---",
+  "result": {
+    "results": [
+      {
+        "title": "Hamburg forwarder pilots AI dispatch across 40 trucks",
+        "summary": "A 300-employee freight forwarder reports 12% fewer empty miles after a six-month pilot.",
+        "source": "Example Logistics Weekly",
+        "published": "2026-09-02"
+      },
+      {
+        "title": "Quarterly results: Example Freight Corp",
+        "summary": "Revenue up 3%; no mention of technology programs.",
+        "source": "Example Wire",
+        "published": "2026-08-30"
+      },
+      {
+        "title": "The history of the shipping container",
+        "summary": "A long read on standardization since 1956.",
+        "source": "Example Review",
+        "published": "2025-11-10"
+      },
+      {
+        "title": "EU rules on algorithmic route planning take effect",
+        "summary": "New transparency duties for dispatch software used by carriers.",
+        "source": "Example Policy Brief",
+        "published": "2026-09-15"
+      }
+    ]
+  },
+  "judge": "examples/judge/articles-brief/judge.json"
+}

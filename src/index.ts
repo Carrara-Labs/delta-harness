@@ -9,12 +9,24 @@ import { dirname, resolve } from "node:path";
 import cockpitHtml from "../assets/cockpit.html" with { type: "text" };
 import { builtinTools } from "./builtins";
 import { FIXED_OPERATOR_FILES, SELF_FILE } from "./bundle";
-import { cliBundle, cliDev, cliInit, cliSend, cliWatch } from "./cli";
+import {
+  cliBundle,
+  cliDev,
+  cliInit,
+  cliJudgePromote,
+  cliJudgeTest,
+  cliSend,
+  cliWatch,
+} from "./cli";
 import { type Config, devConfigView, loadConfig } from "./config";
 import { openDb } from "./db";
 import { Events } from "./events";
 import { Exporter } from "./exporter";
 import { sweepTrash } from "./files";
+import { JudgeLane, withRequiredJudge } from "./judge";
+import { chatProvider, noneProvider, typesafeProvider } from "./judge-providers";
+import { fsRecipeStore } from "./judge-recipes";
+import { validateRequiredDefaults } from "./judge-tool";
 import { acquireLease, releaseLease, renewLease } from "./lease";
 import { LocalSkillsAdapter } from "./local-skills";
 import { McpRegistry } from "./mcp";
@@ -26,9 +38,11 @@ import { chatVia, markWireSuspect, warmupWire } from "./provider";
 import { Queue } from "./queue";
 import { pruneLocalState } from "./retention";
 import type { Deps } from "./run";
+import { registerSecretValue } from "./scrub";
 import { loadSelf } from "./self";
 import { createServer } from "./server";
 import { stripSkillRegistryTools } from "./skill-registry";
+import type { ToolDef } from "./tools";
 import { elide, testTools } from "./tools";
 import { declaredNames, Vault } from "./vault";
 import { HARNESS_VERSION } from "./version";
@@ -58,6 +72,7 @@ function buildDeps(cfg: Config, dbPath: string): Deps {
       codeCli: cfg.codeCli,
       selfCmd: selfCmd(),
       subagentDepth: cfg.subagentDepth,
+      ...(cfg.judgeTool ? { judgeTool: true } : {}),
       ...(cfg.controlUrl ? { controlUrl: cfg.controlUrl } : {}),
       ...(cfg.controlToken ? { controlToken: cfg.controlToken } : {}),
       vault,
@@ -84,11 +99,41 @@ function buildDeps(cfg: Config, dbPath: string): Deps {
         return res.ok || res.aborted ? res : chat(req);
       }
     : undefined;
+  // The judge lane: one process-wide instance (its in-flight bound and cooldown are shared by
+  // every run), built only when the key + egress authorization are present AND a policy exists.
+  if (cfg.judge?.kind === "typesafe") registerSecretValue("DELTA_JUDGE_KEY", cfg.judge.key); // an echoing endpoint never lands the key in a row or an event
+  const judgeProvider = !cfg.judge
+    ? undefined
+    : cfg.judge.kind === "chat"
+      ? chatProvider({
+          model: cfg.judge.model,
+          // The operator's providers pinned to the judge model, no fallback to the main lane.
+          providers: cfg.providers
+            .filter((p) => !(p.api === "responses" && /claude/i.test(cfg.judge?.model ?? "")))
+            .map((p) => ({ ...p, models: [cfg.judge?.model ?? ""] })),
+          timeoutMs: cfg.judge.timeoutMs,
+        })
+      : typesafeProvider(cfg.judge);
+  // Checks-only policies decide in code and need no provider; a question does.
+  const asking = cfg.judgePolicies.filter((p) => Object.keys(p.questions).length);
+  if (!judgeProvider && (asking.length || cfg.judgeTool))
+    for (const p of asking)
+      console.warn(
+        `[config] judge.json policy "${p.name}" asks questions but no judge provider is configured (DELTA_JUDGE_KEY + DELTA_JUDGE_EGRESS=1, or provider: {kind: "chat"}): its questions will abstain`,
+      );
+  const judge =
+    judgeProvider && (cfg.judgePolicies.length || cfg.judgeTool)
+      ? new JudgeLane({ policies: cfg.judgePolicies, provider: judgeProvider })
+      : cfg.judgePolicies.length || cfg.judgeTool
+        ? new JudgeLane({ policies: cfg.judgePolicies, provider: noneProvider() })
+        : undefined;
   return {
     db,
     events: new Events(db, cfg.agentId ? { agentId: cfg.agentId } : {}),
     chat,
     ...(chatUtility ? { chatUtility } : {}),
+    ...(judge ? { judge } : {}),
+    ...(judge && cfg.judgeTool ? { judgeTool: cfg.judgeTool } : {}),
     tools,
     workspace: cfg.workspace,
     scratchDir: cfg.scratchDir,
@@ -175,6 +220,11 @@ Usage:
   delta run "<task>"    execute one task and print the answer
   delta bundle apply    re-seed the fixed bundle files (POLICY/vocab/context) from
                         their base64 env — never DELTA.md
+  delta judge test <fixture.json>
+                        dry-run the judge lane on one saved tool result: no network,
+                        prints the ask, rows and the exact first request
+  delta judge promote <name|file.json>
+                        print the hash to pin in judge.json for a saved recipe
   delta --version       print the version
 
 Docs: https://deltaharness.dev`);
@@ -184,6 +234,12 @@ if (process.argv[2] === "init") process.exit(await cliInit(process.argv.slice(3)
 if (process.argv[2] === "dev") process.exit(await cliDev(process.argv.slice(3), selfCmd()));
 if (process.argv[2] === "send") process.exit(await cliSend(process.argv.slice(3)));
 if (process.argv[2] === "watch") process.exit(await cliWatch(process.argv.slice(3)));
+// Standalone: a dry run must not depend on the daemon config loading (an unrelated malformed
+// variable would block the operator from seeing what the judge would send).
+if (process.argv[2] === "judge" && process.argv[3] === "test")
+  process.exit(await cliJudgeTest(process.argv.slice(4), process.env));
+if (process.argv[2] === "judge" && process.argv[3] === "promote")
+  process.exit(await cliJudgePromote(process.argv.slice(4)));
 
 const cfg = loadConfig();
 
@@ -351,7 +407,35 @@ if (!cfg.safeMode) {
 
   // Connect configured MCP servers (spec §D). Their tools fold into the registry
   // and appear in the tool directory. A failing server is logged, never fatal.
-  mcp = new McpRegistry(deps.tools, deps.vault ?? null);
+  // A required-judge rule amends the named tool's schema and strips the judgment before the
+  // call reaches the server, on connect and on every reconnect.
+  const bootShelf =
+    deps.judge && deps.judgeTool
+      ? fsRecipeStore(resolve(deps.workspace), deps.judgeTool.recipes, "boot", {
+          model: deps.judge.model,
+          engine: HARNESS_VERSION,
+        })
+      : undefined;
+  // The promoted recipes, named at the call site of a required fetch (read once at boot).
+  const promotedShelf = (() => {
+    try {
+      return (bootShelf?.list() ?? [])
+        .filter((x) => x.status === "promoted")
+        .map((x) => ({ name: x.name, purpose: x.purpose }));
+    } catch {
+      return [];
+    }
+  })();
+  const requireJudge = (def: ToolDef): ToolDef => {
+    const p = deps.judge?.policyFor(def.name);
+    return p?.require ? withRequiredJudge(def, p, promotedShelf) : def;
+  };
+  for (const [n, def] of [...deps.tools]) deps.tools.set(n, requireJudge(def));
+  mcp = new McpRegistry(deps.tools, deps.vault ?? null, requireJudge);
+  // Every require rule's default must be usable before the requirement is advertised: on the
+  // shelf, matching its pin, valid for the policy's tool. A bad default is a boot error.
+  if (deps.judge && deps.judgeTool && bootShelf && deps.judge.policies.some((p) => p.require))
+    validateRequiredDefaults(deps.judge.policies, deps.judgeTool, bootShelf);
   for (const server of cfg.mcpServers) {
     const r = await mcp.add(server);
     console.log(

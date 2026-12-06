@@ -399,6 +399,10 @@ export class McpRegistry {
   constructor(
     private registry: Tools,
     private vault?: Vault | null,
+    /** Applied to every tool a server offers, on connect and on every reconnect, before it is
+     * registered (an operator rule such as a required judge parameter; a bad rule is an error
+     * for that server, reported, never a crash). */
+    private decorate?: (def: ToolDef) => ToolDef,
   ) {}
 
   /** Connect a server and fold its tools in. Errors are returned, not thrown —
@@ -414,9 +418,12 @@ export class McpRegistry {
     try {
       conn = new McpConnection(config, this.vault);
       const defs = await conn.connect();
+      // Decorate EVERYTHING before publishing anything: a rule that fails on one tool leaves
+      // no partial server in the registry (the connection is closed below).
+      const ready = defs.map((def) => (this.decorate ? this.decorate(def) : def));
       this.connections.set(config.name, conn);
-      for (const def of defs) this.registry.set(def.name, def);
-      return { ok: true, tools: defs.length };
+      for (const def of ready) this.registry.set(def.name, def);
+      return { ok: true, tools: ready.length };
     } catch (e) {
       conn?.close(); // reap the child/socket if it was constructed — never tracked for removal
       return { ok: false, tools: 0, error: redactSecretValues(String(e)).slice(0, 500) };

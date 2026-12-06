@@ -5,6 +5,7 @@
 // model decides (spec §B sub-turn resume).
 
 import type { UtilityPurpose } from "./events";
+import type { RecipeStore } from "./judge-recipes";
 import type { ChatRequest, ModelResult, ToolSpec, Usage } from "./provider";
 
 /** One `recall` hit: a matching earlier message in this thread, with a pointer to the
@@ -42,6 +43,14 @@ export type ArtifactPage = {
 export type TodoStatus = "pending" | "doing" | "done" | "dropped";
 export type TodoItem = { text: string; status: TodoStatus };
 
+export type JudgeRail = {
+  /** Reserve `usd`; returns the amount granted (0 = none). Persisted immediately (a crash keeps
+   * the reservation as spend, conservatively). */
+  reserve: (usd: number) => number;
+  /** Replace the reservation with the actual charge and record it on the run. */
+  settle: (granted: number, charged: number) => void;
+};
+
 export type ToolCtx = {
   /** Workspace root for file tools; absolute path. */
   workspace: string;
@@ -76,6 +85,16 @@ export type ToolCtx = {
    * and get back a distilled summary + artifact path per task. Absent in a research child (depth
    * cap) and in bare/oneshot contexts. */
   research?: (tasks: string[]) => Promise<string>;
+  /** The `judge` tool's hands (judge lane, slice 2): run an agent-designed judgment over rows of
+   * this run through the operator's rails. Absent unless the lane and the rails are configured. */
+  judgeTool?: (args: Record<string, unknown>) => Promise<string>;
+  /** The run's judge spend rail (judge lane): one admission gate for the shadow lane and the
+   * tool, persisted on the run row, and bounded by the run's own dollar budget. */
+  judgeRail?: JudgeRail;
+  /** The workspace's recipe shelf for this run (the judge tool and required fetches). */
+  judgeRecipes?: RecipeStore;
+  /** The earlier asks' inputs of this run's session, oldest first, read once per run. */
+  judgePriorInputs?: () => readonly string[];
   signal?: AbortSignal;
   /** The run's provider — for tools that need a model call (eval_n judging,
    * result summarization). Absent in bare tool contexts. */
@@ -174,6 +193,13 @@ export function elide(text: string, max = 20_000): string {
 export function spillPathFor(workspace: string, runId: string, callId: string): string {
   const safe = (s: string) => s.replace(/[^\w-]/g, "_").slice(0, 80);
   return `${workspace}/.delta/spill/${safe(runId)}.${safe(callId)}.txt`;
+}
+
+/** Where a filtering judge keeps the UNTOUCHED result of a call (the rows it removed included):
+ * its own file beside the spill, never the spill path itself (a later cap of the filtered view
+ * must not overwrite the source). The judge tool resolves `source.call_id` from here first. */
+export function judgeSourcePathFor(workspace: string, runId: string, callId: string): string {
+  return spillPathFor(workspace, runId, callId).replace(/\.txt$/, ".judge-source.txt");
 }
 
 /** The sanitized `<runId>.` filename prefix spill files carry — one definition beside

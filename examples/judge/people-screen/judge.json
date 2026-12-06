@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "policies": {
+    "people": {
+      "on": "tool.result",
+      "tool": "people_search",
+      "rows": "output.data",
+      "row_fields": ["title", "company", "location", "current_job.start", "skills"],
+      "ask": {
+        "from": "run.input",
+        "after": "ASK:",
+        "until": "\n---",
+        "thread": 4
+      },
+      "derive": {
+        "tenure_months": {
+          "months_between": ["current_job.start", "now"]
+        }
+      },
+      "checks": {
+        "tenure_ok": {
+          "lte": ["tenure_months", 16]
+        }
+      },
+      "questions": {
+        "fits": {
+          "instructions": "Does `row` fit the ask on role, seniority, company type and location? `row.tenure_months` is the months in the current role, already computed; do not compute dates yourself."
+        }
+      },
+      "threshold": {
+        "fits": 0.5
+      },
+      "mode": "tag",
+      "batch": 5,
+      "max_rows": 200
+    }
+  }
+}

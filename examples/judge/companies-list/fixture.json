@@ -1,0 +1,40 @@
+{
+  "tool": "company_search",
+  "input": "-",
+  "result": {
+    "output": {
+      "kind": "company",
+      "data": [
+        {
+          "name": "Example Health OS",
+          "industry": "healthtech",
+          "headcount": 120,
+          "founded": "2019-04",
+          "description": "Bed management software used by 60 hospitals in Germany and the Netherlands."
+        },
+        {
+          "name": "Example Ledger",
+          "industry": "fintech",
+          "headcount": 80,
+          "founded": "2020-01",
+          "description": "Accounting automation for SMBs."
+        },
+        {
+          "name": "Example Clinic Cloud",
+          "industry": "software",
+          "headcount": 900,
+          "founded": "2012-06",
+          "description": "Electronic records for private clinics and hospital groups."
+        },
+        {
+          "name": "Example Radiology AI",
+          "industry": "saas",
+          "headcount": 60,
+          "founded": "2021-09",
+          "description": "Reads chest X-rays for radiology departments in NHS trusts."
+        }
+      ]
+    }
+  },
+  "judge": "examples/judge/companies-list/judge.json"
+}

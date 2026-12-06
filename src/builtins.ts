@@ -26,6 +26,7 @@ import {
   sniffMime,
   trashFile,
 } from "./files";
+import { JUDGE_TOOL_DESCRIPTION } from "./judge-tool";
 import type { Usage } from "./provider";
 import { currentSelf, looksLikeSpineEcho } from "./self";
 import { assertPublicUrl } from "./ssrf";
@@ -47,6 +48,9 @@ export type BuiltinConfig = {
   /** Command prefix that re-invokes this binary; `run <task>` gets appended. */
   selfCmd: string[];
   subagentDepth: number;
+  /** The operator enabled the agent-callable `judge` tool (judge.json `tool.enabled` + the lane);
+   * the tool is registered only then, so its description never rides a spine that cannot use it. */
+  judgeTool?: boolean;
   /** Control-plane base URL + this VM's gateway token — enables the self-scheduling tools
    * (Sprint 4). Both absent → the tools aren't registered (graceful-off for dev binaries). */
   controlUrl?: string;
@@ -142,6 +146,11 @@ function fileClass(workspace: string, abs: string): "self" | "operator" | "reser
   const rel = abs === workspace ? "" : abs.slice(workspace.length + 1);
   if (rel === SELF_FILE) return "self";
   if (FIXED_OPERATOR_FILES.has(rel)) return "operator";
+  // The judge recipe shelf: written only by the engine's save path (the loader boundary the
+  // draft-versus-promoted distinction depends on); readable, so the agent can review its own.
+  // Its ancestors too: moving or deleting `skills` would carry the shelf out of the guard.
+  if (rel === "skills" || rel === "skills/judge" || rel.startsWith("skills/judge/"))
+    return "operator";
   if (
     rel === ".env" ||
     rel.startsWith(".env.") ||
@@ -961,6 +970,94 @@ export function builtinTools(
       if (!preclaimed) (claim as { release?: () => void } | undefined)?.release?.();
     }
   };
+
+  // The agent-callable `judge` tool (judge lane, slice 2). Registered whenever the engine offers
+  // its hands on the context (the lane + the operator's rails exist); NOT read-only on purpose:
+  // it sends projected rows to a vendor and spends the run's budget, so a research child never
+  // inherits it unless the operator says so in a later slice.
+  if (cfg.judgeTool)
+    add({
+      name: "judge",
+      description: JUDGE_TOOL_DESCRIPTION,
+      parameters: {
+        type: "object",
+        properties: {
+          source: {
+            type: "object",
+            description:
+              "{call_id: <a tool call id of this run whose result holds rows>} or {rows: [...]} (at most 200 inline)",
+          },
+          tool: {
+            type: "string",
+            description: "the tool that produced the rows (names the operator's field list)",
+          },
+          ask: { type: "string", description: "what the user is looking for, in one paragraph" },
+          judge_fields: {
+            type: "array",
+            items: { type: "string" },
+            description: "row fields the judge may read (operator-allowlisted)",
+          },
+          return_fields: {
+            type: "array",
+            items: { type: "string" },
+            description:
+              "row fields returned per match (operator-allowlisted); omit for scores only",
+          },
+          questions: {
+            type: "object",
+            description:
+              "{id: {instructions, criteria?: {true, false}}}, 1 to 8 yes/no questions, each about one property visible in judge_fields",
+          },
+          derive: {
+            type: "object",
+            description:
+              '{name: {months_between: [field | "now", field | "now"]} | {days_between: [...]} | {len: field} | {sum: field}}: values computed from the full row before the judge reads it (a tenure in months, a count, a length, a total); the judge sees them as fields and checks can read them',
+          },
+          checks: {
+            type: "object",
+            description:
+              "{id: {lte: [field, number]} | lt | gt | gte | {eq: [field, value]} | ne | {in: [field, [values]]} | {exists: field}}: rules decided in code, no judge call; each gates the verdict like a question; a missing value is unknown, never a no",
+          },
+          combine: {
+            type: "object",
+            description: "{all: [ids]} or {any: [ids]} over question and check ids; default: all",
+          },
+          threshold: { type: "number", description: "probability that counts as yes, default 0.5" },
+          reject: {
+            type: "number",
+            description:
+              "below this a score is a no; between it and threshold the row is unknown (default = threshold)",
+          },
+          replace: {
+            type: "boolean",
+            description:
+              "with recipe: swap the recipe's questions/derive/checks for yours instead of adding to them",
+          },
+          return: { type: "string", enum: ["matches", "scores", "counts"] },
+          recipe: { type: "string", description: "a saved recipe name to start from" },
+          save: {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              purpose: { type: "string", description: "one line: what it selects" },
+              revise: { type: "boolean", description: "replace your own earlier draft" },
+            },
+            required: ["name", "purpose"],
+          },
+          list: { type: "boolean", description: "true: show the shelf, nothing else" },
+        },
+        // Validated by mode in code: a judgment needs source/ask/judge_fields/questions (a
+        // recipe can supply the last two); {list: true} stands alone.
+        required: [],
+      },
+      idempotent: false, // paid egress with no provider-side dedupe: never silently re-fired on resume
+      timeoutMs: 0, // bounded by the operator's deadline_ms rail, not the tool default
+      execute: async (args, ctx) => {
+        if (!ctx.judgeTool)
+          return "[tool error] judge is not available in this context (no judge lane, or the operator did not enable the tool)";
+        return ctx.judgeTool(args);
+      },
+    });
 
   if (cfg.subagentDepth < 1) {
     add({

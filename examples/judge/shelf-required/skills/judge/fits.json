@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "name": "fits",
+  "purpose": "generic fit to the ask on role, company type and location, with tenure in months on the row",
+  "definition": {
+    "judge_fields": ["title", "company", "location", "current_job.start"],
+    "derive": {
+      "tenure_months": {
+        "months_between": ["current_job.start", "now"]
+      }
+    },
+    "questions": {
+      "fits": {
+        "instructions": "Does `row` fit the ask on role, company type and location? `row.tenure_months` is the months in the current role, already computed."
+      }
+    },
+    "threshold": 0.5,
+    "return": "matches"
+  },
+  "provenance": {
+    "author_run": "operator",
+    "created": "2026-09-22T00:00:00.000Z",
+    "model": "jev-1.13.0",
+    "engine": "0.2.18"
+  }
+}

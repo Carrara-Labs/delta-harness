@@ -8,7 +8,7 @@
 
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
-import { readdirSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { SkillRegistryAdapter } from "./adapter-defaults";
 import type { CapabilityAdapter } from "./adapters";
@@ -17,6 +17,23 @@ import { listArtifacts, readArtifact, readTodo, searchHistory, writeTodo } from 
 import { type Events, emitUtilityCall, type Spine } from "./events";
 import { expandImageMarkers } from "./files";
 import { hydrate, type RecalledMemory, recallAgentMemory } from "./hydrate";
+import type { Decision } from "./judge";
+import {
+  filterResult,
+  type JudgeLane,
+  type JudgeToolRails,
+  kindMatches,
+  liveRows,
+  policyApplies,
+  requireApplies,
+  resolveRows,
+  resolveThreadAsk,
+  TAG_BLOCK_MAX,
+  type TagOutcome,
+  tagResult,
+} from "./judge";
+import { fsRecipeStore } from "./judge-recipes";
+import { type PerCallJudgment, parsePerCallJudgment, runJudgeTool } from "./judge-tool";
 import type { Policy } from "./policy";
 import { renderPolicy } from "./policy";
 import { type Budget, getProfile, grantSelfWrite, SAFE_FLOOR } from "./profiles";
@@ -47,6 +64,9 @@ import {
   capAndSpill,
   elide,
   elidedArgsRejection,
+  type JudgeRail,
+  judgeSourcePathFor,
+  spillPathFor,
   spillRunPrefix,
   type ToolCtx,
   type ToolDef,
@@ -54,6 +74,7 @@ import {
   toolSpecs,
 } from "./tools";
 import type { Vault } from "./vault";
+import { HARNESS_VERSION } from "./version";
 import { NEUTRAL_VOCAB, type Vocab } from "./vocab";
 
 /** Hard cap on resident (pinned) tool schemas. Keeps any profile — even a mis-set all-pinned one —
@@ -147,6 +168,12 @@ export type Deps = {
    * compaction summaries, reflection, eval_n judging (2–5× cheaper each). Falls
    * back to `chat` on failure; absent → everything rides the main cascade. */
   chatUtility?: (req: ChatRequest) => Promise<ModelResult>;
+  /** The judge lane (judge.ts): shadow judgments on tool results per the bundle's judge.json.
+   * Absent → no policy fires. Never changes a result in this slice. */
+  judge?: JudgeLane;
+  /** Rails for the agent-callable `judge` tool; present only when the operator enabled it. */
+  judgeTool?: JudgeToolRails;
+  /** The judge's input price, for the tool's spend reservation. */
   tools: Tools;
   workspace: string;
   /** Engine scratch root; defaults to the workspace (see config.scratchDir). */
@@ -240,6 +267,29 @@ export type RunRequest = {
   idempotency_terminal?: boolean;
   metadata?: Record<string, unknown>;
 };
+
+/** The user text that started a run, for the judge lane's `ask` extraction. */
+function runInputOf(run: RunRow): string | undefined {
+  try {
+    const req = JSON.parse(run.request) as { input?: unknown };
+    return typeof req.input === "string" ? req.input : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The inputs of the earlier runs in this run's session in conversation order (by `seq`, never
+ * by timestamp: milliseconds tie), oldest first, capped. */
+function priorInputsOf(db: Database, run: RunRow, max: number): string[] {
+  if (max <= 0) return [];
+  const rows = db
+    .query("SELECT request FROM runs WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?")
+    .all(run.session_id, run.seq, max) as { request: string }[];
+  return rows
+    .map((x) => runInputOf({ request: x.request } as RunRow))
+    .filter((x): x is string => x !== undefined)
+    .reverse();
+}
 
 export type RunRow = {
   id: string;
@@ -441,7 +491,8 @@ export async function executeRun(
     return map;
   };
   let researchSeq = 0; // distinct artifact dirs per `research` call within this run
-  let researchInFlight = false; // at most one research batch per turn (bounds N + budget across calls)
+  let researchInFlight = false;
+  /** Dollars this run spent on the judge tool; the operator's per-run rail compares against it. */
   // Turn-failure integrity (0.2.7): a `remember` write commits DELTA.md the instant it succeeds
   // (durable, snapshotted) — even if the turn later hits the budget wall. Track it so finalize can
   // acknowledge the committed side effect instead of returning a bare "failed", which reads as
@@ -470,6 +521,55 @@ export async function executeRun(
     maxCostUsd: Math.max(0, profile.budget.maxCostUsd - usage.costUsd),
   });
   const scratchRoot = resolve(deps.scratchDir ?? deps.workspace);
+  // The judge spend rail (judge lane): ONE admission gate for the shadow lane and the `judge`
+  // tool. Spend is persisted on the run row (`usage.judgeUsd`) the moment it is reserved, so a
+  // crash keeps the reservation as spend (conservative) and a resume never re-opens the rail;
+  // it is also bounded by the run's own dollar budget, so the judge can never be the call that
+  // takes a run past its ceiling.
+  let judgeUsd = Number((usage as { judgeUsd?: number }).judgeUsd ?? 0);
+  const persistJudgeUsd = () => {
+    (usage as { judgeUsd?: number }).judgeUsd = judgeUsd;
+    db.query("UPDATE runs SET usage = ? WHERE id = ?").run(JSON.stringify(usage), run.id);
+  };
+  let priorInputsCache: string[] | undefined;
+  const recipeStore =
+    deps.judgeTool && deps.judge
+      ? fsRecipeStore(resolve(deps.workspace), deps.judgeTool.recipes, run.id, {
+          model: deps.judge.model,
+          engine: HARNESS_VERSION,
+        })
+      : undefined;
+  const judgeRail: JudgeRail = {
+    reserve: (usd) => {
+      const cap = deps.judgeTool?.budget.max_cost_per_run_usd ?? Number.POSITIVE_INFINITY;
+      if (!Number.isFinite(usd) || usd < 0) return 0;
+      if (usd > cap - judgeUsd) return 0;
+      // The run's own ceiling, net of every outstanding reservation (research children hold
+      // theirs in `reservedCost`; a judge reservation joins the same pool so neither side can
+      // read the remainder the other already holds).
+      // `remainingBudget` already nets out usage.costUsd, which the charge below joins; the
+      // research children's reservations are the only outstanding commitments not yet in it.
+      if (usd > remainingBudget().maxCostUsd - reservedCost) return 0;
+      judgeUsd += usd;
+      // Charged at reservation time: a crash between here and settle leaves the estimate on
+      // the run's cost (conservative), never a free request.
+      addUsage(usage, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, costUsd: usd });
+      persistJudgeUsd();
+      return usd;
+    },
+    settle: (granted, charged) => {
+      judgeUsd += charged - granted;
+      addUsage(usage, {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        total: 0,
+        costUsd: charged - granted,
+      });
+      persistJudgeUsd();
+    },
+  };
   const ctx: ToolCtx = {
     workspace: resolve(deps.workspace),
     scratchDir: scratchRoot,
@@ -496,6 +596,85 @@ export async function executeRun(
     // policy) and start resident on the parent's pinned set, searching for the rest. `researchSeq`
     // keeps each call's artifacts on distinct paths; the in-flight guard stops two concurrent
     // `research` calls in one turn from each admitting N children and over-spending the budget (codex).
+    // The agent-callable `judge` tool (slice 2): bound to THIS run's journal (a call id is a
+    // handle, never a path), charged to this run, with the run's cancellation and a per-run
+    // dollar rail the operator set. Absent unless the lane and the rails are configured.
+    ...(deps.judge
+      ? {
+          judgeRail,
+          judgePriorInputs: () => {
+            if (priorInputsCache === undefined) {
+              const max = Math.max(
+                0,
+                ...(deps.judge as JudgeLane).policies.map((p) =>
+                  "literal" in p.ask ? 0 : (p.ask.thread ?? 0),
+                ),
+              );
+              priorInputsCache = priorInputsOf(db, run, max);
+            }
+            return priorInputsCache;
+          },
+          ...(recipeStore ? { judgeRecipes: recipeStore } : {}),
+          ...(deps.judgeTool
+            ? {
+                judgeTool: (args: Record<string, unknown>) =>
+                  runJudgeTool(args, {
+                    lane: deps.judge as JudgeLane,
+                    rails: deps.judgeTool as JudgeToolRails,
+                    rail: judgeRail,
+                    recipes: recipeStore,
+                    // A call id is a handle to THIS run's journal. The journal holds the post-cap
+                    // text; when that text carries the spill marker the complete result is at
+                    // the engine's own deterministic spill path (the current scratch root, else
+                    // the workspace it may have lived under before a relocation), never a path
+                    // parsed out of the text.
+                    callResult: (callId) => {
+                      const row = db
+                        .query(
+                          "SELECT tool, result FROM journal WHERE run_id = ? AND call_id = ? AND status = 'done'",
+                        )
+                        .get(run.id, callId) as { tool: string; result: string | null } | null;
+                      if (!row || row.result == null) return null;
+                      // A filtering judge kept the untouched result in its own file: that is the
+                      // source, rows it removed included. A filtered view whose file is gone is
+                      // named as such, never re-judged as if it were whole.
+                      for (const root of [scratchRoot, resolve(deps.workspace)]) {
+                        try {
+                          const full = readFileSync(
+                            judgeSourcePathFor(root, run.id, callId),
+                            "utf8",
+                          );
+                          if (full) return { tool: row.tool, result: full };
+                        } catch {
+                          /* not filtered under this root */
+                        }
+                      }
+                      if (row.result.startsWith('{"_judge":{"mode":"filter"'))
+                        return {
+                          error: `the untouched result of "${callId}" (rows the judge removed included) is no longer on disk; fetch again`,
+                        };
+                      if (row.result.includes("full output saved to ")) {
+                        for (const root of [scratchRoot, resolve(deps.workspace)]) {
+                          try {
+                            const full = readFileSync(spillPathFor(root, run.id, callId), "utf8");
+                            if (full) return { tool: row.tool, result: full };
+                          } catch {
+                            /* try the next root, then the capped text */
+                          }
+                        }
+                      }
+                      return { tool: row.tool, result: row.result };
+                    },
+                    emitCall: (attrs) =>
+                      events.emit("judge.call", { ...spine, turn: stepCount }, attrs),
+                    emitDecision: (attrs) =>
+                      events.emit("judge.decision", { ...spine, turn: stepCount }, attrs),
+                    ...(opts.signal ? { signal: opts.signal } : {}),
+                  }),
+              }
+            : {}),
+        }
+      : {}),
     research: async (tasks) => {
       if (researchInFlight)
         return "[tool error] a research batch is already running this turn — wait for it to finish";
@@ -1760,6 +1939,104 @@ async function execCall(
     .get(run.id, call.id) as { status: string; result: string | null } | null;
 
   let result: string;
+  /** The redacted pre-cap result the judge lane scores, once the checkpoint is durable. */
+  let preCapForJudge: string | undefined;
+  // The judge lane: score the rows of this result against the run's ask. Shadow runs AFTER the
+  // checkpoint (the tool outcome is durable and a restart replays it without re-judging) and
+  // records the decision; tag runs BEFORE the cap and the checkpoint so its verdict is in the
+  // bytes the model reads and in the journal (a replayed row is already tagged, never re-judged).
+  // Never on a replayed journal row, never throwing into the turn. Billed through `usage` like a
+  // utility call so the cost ceiling sees it; tokens deliberately NOT counted (a judge call reads
+  // the result, it is not model context).
+  const basePolicy = deps.judge?.policyFor(name);
+  /** The policy for THIS call: the operator's, or with the fetch's required judgment folded in. */
+  let judgePolicy = basePolicy;
+  let perCall: PerCallJudgment | undefined;
+  const runJudge = async (): Promise<Decision | undefined> => {
+    if (!deps.judge || !judgePolicy || preCapForJudge === undefined) return undefined;
+
+    // Admission through the run's shared rail: an upper bound on the state (the result itself)
+    // plus the questions, or the lane abstains for this result.
+    const priorInputs = "literal" in judgePolicy.ask ? [] : (ctx.judgePriorInputs?.() ?? []);
+    const shadowEstimate = (() => {
+      try {
+        const parsed = JSON.parse(preCapForJudge);
+        const rows = resolveRows(parsed, judgePolicy);
+        const ask = resolveThreadAsk(judgePolicy.ask, runInputOf(run), priorInputs);
+        if (!rows || ask === undefined || !kindMatches(judgePolicy, parsed)) return 0; // judge() will skip shape / no_ask / kind
+        return deps.judge.estimate(
+          judgePolicy,
+          ask,
+          liveRows(judgePolicy, rows.slice(0, judgePolicy.max_rows)).map(
+            (i) => rows[i] as Record<string, unknown>,
+          ),
+        );
+      } catch {
+        return 0;
+      }
+    })();
+    const granted = ctx.judgeRail ? ctx.judgeRail.reserve(shadowEstimate) : shadowEstimate;
+    if (ctx.judgeRail && granted < shadowEstimate && judgePolicy.checks) {
+      // No budget for the questions: the checks still decide what they can, for free.
+      ctx.judgeRail.settle(granted, 0);
+      try {
+        const d = await deps.judge.judge(
+          { ...judgePolicy, questions: {} },
+          { result: preCapForJudge, runInput: runInputOf(run), priorInputs, callId: call.id },
+          (attrs) => events.emit("judge.call", spine, attrs),
+        );
+        return { ...d, skipped: "budget" };
+      } catch {
+        return undefined;
+      }
+    }
+    if (ctx.judgeRail && granted < shadowEstimate) {
+      events.emit("judge.decision", spine, {
+        policy: judgePolicy.name,
+        mode: judgePolicy.mode,
+        tool: name,
+        call_id: call.id,
+        skipped: "budget",
+        rows_in: 0,
+        ...(judgePolicy.mode !== "shadow" ? { tagged: false } : {}),
+        ...(perCall ? { origin: "require", effective_hash: perCall.effective_hash } : {}),
+      });
+      return undefined;
+    }
+    try {
+      const decision = await deps.judge.judge(
+        judgePolicy,
+        {
+          result: preCapForJudge,
+          runInput: runInputOf(run),
+          priorInputs,
+          callId: call.id,
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+          ...(perCall && deps.judgeTool ? { deadlineMs: deps.judgeTool.budget.deadline_ms } : {}),
+        },
+        (attrs) => events.emit("judge.call", spine, attrs),
+      );
+      ctx.judgeRail?.settle(granted, decision.charged_usd);
+      return decision;
+    } catch (e) {
+      ctx.judgeRail?.settle(granted, granted);
+      events.emit("judge.decision", spine, {
+        policy: judgePolicy.name,
+        mode: judgePolicy.mode,
+        tool: name,
+        call_id: call.id,
+        skipped: "error",
+        "error.message": String(e).slice(0, 200),
+        ...(judgePolicy.mode !== "shadow" ? { tagged: false } : {}),
+        ...(perCall ? { origin: "require", effective_hash: perCall.effective_hash } : {}),
+      });
+      return undefined;
+    }
+  };
+  const recordDecision = (decision: Decision, extra: Record<string, unknown> = {}) => {
+    const { scores, row_scores: _rowScores, now: _now, ...rest } = decision;
+    events.emit("judge.decision", spine, { ...rest, ...extra, scores: JSON.stringify(scores) });
+  };
   /** The arguments as PARSED for execution, so the commit-time elision never parses twice. */
   let executedArgs: Record<string, unknown> | undefined;
   if (journal?.status === "done") {
@@ -1801,6 +2078,8 @@ async function execCall(
             `reissue valid arguments (use a smaller/chunked payload if they were cut)`,
         );
       const args = parsed.args;
+      // A policy scoped to some operations (`when`) leaves every other call of the tool alone.
+      if (judgePolicy && !policyApplies(judgePolicy, args)) judgePolicy = undefined;
       // Refuse a call that echoes an engine placeholder back at us, BEFORE it executes. Silent
       // acceptance means the tool persists the marker as if it were real content.
       // Gated on the cap: with elision disabled the engine never emits a marker, so no echo is
@@ -1810,6 +2089,57 @@ async function execCall(
       const echoed = (deps.toolArgCap ?? 0) > 0 ? elidedArgsRejection(args) : null;
       if (echoed) throw new Error(echoed.replace("[tool error] ", ""));
       executedArgs = args; // reused by the elision below — the object is parsed exactly once
+      // A required judgment (slice 2c): validated here, BEFORE the fetch, against the rails and
+      // the shelf; a bad or missing one refuses the call and fetches nothing. What passes
+      // becomes this call's policy (questions, threshold, fields); the tool wrapper strips it.
+      if (basePolicy?.require && requireApplies(basePolicy, args)) {
+        const rq = basePolicy.require;
+        if (!deps.judgeTool)
+          throw new Error("a judge is required on this fetch but the judge tool rails are off");
+        try {
+          perCall = parsePerCallJudgment(args[rq.arg], deps.judgeTool, name, ctx.judgeRecipes);
+        } catch (e) {
+          throw new Error(
+            `this fetch needs a judge (${e instanceof Error ? e.message : String(e)}). Pass {"${rq.arg}": {"recipe": "${rq.default}"}} for the operator's default, or start from it and add questions for this ask`,
+          );
+        }
+        const th = perCall.threshold;
+        const rj = perCall.reject ?? th;
+        // Every optional block is the judgment's own: a block the call did not carry is absent,
+        // never inherited from the operator's base policy outside the effective hash.
+        const { derive: _bd, checks: _bc, reject: _br, combine: _bk, ...baseRest } = basePolicy;
+        judgePolicy = {
+          ...baseRest,
+          row_fields: perCall.judge_fields,
+          questions: perCall.questions,
+          threshold: Object.fromEntries(Object.keys(perCall.questions).map((q) => [q, th])),
+          ...(perCall.reject !== undefined
+            ? { reject: Object.fromEntries(Object.keys(perCall.questions).map((q) => [q, rj])) }
+            : {}),
+          ...(perCall.derive ? { derive: perCall.derive } : {}),
+          ...(perCall.checks ? { checks: perCall.checks } : {}),
+          ...(perCall.combine ? { combine: perCall.combine } : {}),
+          // The tool rails bound a required judgment like any agent judgment.
+          max_rows: Math.min(basePolicy.max_rows, deps.judgeTool.budget.max_rows_per_call),
+        };
+        // The resolved judgment is on record BEFORE the fetch: a pending call recovers it from
+        // the event log, and a budget or judge failure later still shows what was decided.
+        events.emit("judge.require", spine, {
+          policy: basePolicy.name,
+          tool: name,
+          call_id: call.id,
+          effective_hash: perCall.effective_hash,
+          effective_definition: JSON.stringify(perCall.definition),
+          ...(perCall.recipe
+            ? {
+                recipe: perCall.recipe.name,
+                recipe_hash: perCall.recipe.hash,
+                recipe_status: perCall.recipe.status,
+                recipe_adapted: perCall.recipe.adapted,
+              }
+            : {}),
+        });
+      }
       if (toolMs > 0) {
         // Compose the caller's cancel with a fresh timeout controller; the timer is cleared the
         // moment the tool settles, so a fast call leaves no lingering timer.
@@ -1845,6 +2175,9 @@ async function execCall(
     // the message row, and the telemetry snippet — covers every downstream sink in one line.
     // Cleanup, not containment: no tool returns a vault value, this catches reflections.
     result = redactSecretValues(result);
+    // The judge lane sees the redacted, PRE-cap result (the whole payload, not the elided middle);
+    // it runs after the durable checkpoint below so it can never delay or lose a tool outcome.
+    preCapForJudge = result;
     // A4: record this call's outcome for the batch aggregation (below, after Promise.all). Classify
     // on the RAW pre-cap result — capAndSpill embeds this call's id in its spill-path notice, so an
     // oversized error would look different every call and never compare equal.
@@ -1859,6 +2192,85 @@ async function execCall(
         ? { gap: selfCapGap(result) }
         : {}),
     });
+    // Tag and filter modes: judge now, mark the result, then cap as usual. A refused or failed
+    // call has no rows: nothing to judge, nothing to record.
+    if (judgePolicy && judgePolicy.mode !== "shadow" && !result.startsWith("[tool error]")) {
+      const decision = await runJudge();
+      if (decision) {
+        // The block must fit inside what a cap keeps at the head (capAndSpill keeps 60% of the
+        // cap there), whole or not at all.
+        const cap = deps.toolResultCap ?? 20_000;
+        const jp = judgePolicy;
+        const tagged = (why?: string) =>
+          tagResult(result, jp, decision, Math.min(TAG_BLOCK_MAX, Math.floor(cap * 0.6)), cap, why);
+        let filter: { removed: number } | { reason: string } | undefined;
+        let tag: TagOutcome;
+        if (judgePolicy.mode === "filter") {
+          // The untouched result lands in its own file BEFORE any row is removed; a filtered
+          // view that cannot be kept whole under the cap, or a source that cannot be written,
+          // falls back to tagging (indices over an elided view would lie).
+          const full = judgeSourcePathFor(ctx.scratchDir ?? ctx.workspace, run.id, call.id);
+          let kept = false;
+          try {
+            await Bun.write(full, result);
+            kept = true;
+          } catch {
+            /* fall back to tag */
+          }
+          const f = kept
+            ? filterResult(result, judgePolicy, decision, full, cap)
+            : { reason: "spill" as const };
+          if ("text" in f) {
+            tag = f;
+            filter = { removed: f.counts.rejected };
+          } else {
+            filter = { reason: f.reason };
+            tag = tagged(
+              f.reason === "spill"
+                ? "the untouched copy could not be written"
+                : f.reason === "bulk"
+                  ? "a bulk page is one wrapper per requested id, positions must hold"
+                  : f.reason === "cap"
+                    ? "the filtered view would not fit under the result cap"
+                    : "the row list could not be edited in place",
+            );
+          }
+        } else tag = tagged();
+        if ("text" in tag) result = tag.text;
+        recordDecision(decision, {
+          ...(filter
+            ? "removed" in filter
+              ? { filtered: true, removed: filter.removed }
+              : { filtered: false, filter_reason: filter.reason }
+            : {}),
+          // The block's own verdict counts (the classifier over every question), which the shadow
+          // counter rows_would_filter (below EVERY threshold) does not reflect.
+          ...("text" in tag
+            ? {
+                tagged: true,
+                tag_matched: tag.counts.matched,
+                tag_rejected: tag.counts.rejected,
+                tag_unknown: tag.counts.unknown,
+              }
+            : { tagged: false, tag_reason: tag.reason }),
+          ...(perCall
+            ? {
+                origin: "require",
+                effective_hash: perCall.effective_hash,
+                effective_definition: JSON.stringify(perCall.definition),
+                ...(perCall.recipe
+                  ? {
+                      recipe: perCall.recipe.name,
+                      recipe_hash: perCall.recipe.hash,
+                      recipe_status: perCall.recipe.status,
+                      recipe_adapted: perCall.recipe.adapted,
+                    }
+                  : {}),
+              }
+            : {}),
+        });
+      }
+    }
     // Cap oversized output at the source — it's persisted AND re-sent every turn, and a single
     // giant payload is the top cause of a mid-run context-window overflow. Spill keeps it re-readable.
     result = await capAndSpill(
@@ -1903,6 +2315,10 @@ async function execCall(
     insertMessage(db, run, { role: "tool", tool_call_id: call.id, content: result });
     persistActive(); // tool activations commit atomically with the result
   })();
+  if (judgePolicy?.mode === "shadow") {
+    const decision = await runJudge();
+    if (decision) recordDecision(decision);
+  }
   // H6 shadow: count exact repeats (same tool, same executed arguments, same result). The failure
   // this watches for is a compaction summary that erased "already tried", after which the model
   // re-runs the same call and gets the same answer. Reported as an event so the prevalence and the

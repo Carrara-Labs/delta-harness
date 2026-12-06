@@ -388,3 +388,234 @@ Engine delta {{engine.version}} · agent {{agent.id}} · profile {{profile}}
 Current model: {{model}} · now: {{now.iso}} ({{now.tz}})
 Requester (when provided): {{request.city}}, {{request.country}} · IP {{request.ip}}
 `;
+
+/** `delta judge test <fixture.json>`: with no network, print what the judge lane would do for one
+ * tool result under the current `judge.json`: the matched policy, the ask as the judge would read
+ * it (thread included), the rows it resolved, the exact first request that would leave the box,
+ * and the whole-result size and reserve. Fixture: `{tool, args?, input, prior_inputs?, result, judge?}`
+ * where `result` and `judge` are a value or a path; `judge` falls back to `DELTA_JUDGE_JSON_B64`,
+ * then `./judge.json`. Every string is scrubbed like on the daemon (the key, when set, is
+ * registered first). Nothing is charged, nothing is sent. */
+export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Promise<number> {
+  const {
+    getPath,
+    kindMatches,
+    liveRows,
+    outboundChars,
+    estimateOutbound,
+    parseJudgeFile,
+    policyApplies,
+    policyFor,
+    resolveRows,
+    resolveThreadAsk,
+    buildRequest,
+    JUDGE_DEFAULTS,
+  } = await import("./judge");
+  const { registerSecretValue, scrubText } = await import("./scrub");
+  const { chatProvider } = await import("./judge-providers");
+  const path = argv[0];
+  if (!path || argv.includes("--help")) {
+    console.error(
+      "usage: delta judge test <fixture.json>  (fixture: {tool, input, prior_inputs?, result, judge?})",
+    );
+    return 2;
+  }
+  const load = (v: unknown, what: string): unknown => {
+    if (typeof v !== "string") return v;
+    try {
+      return JSON.parse(readFileSync(resolve(v), "utf8"));
+    } catch (e) {
+      throw new Error(`${what}: cannot read ${v}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+  // Everything printed goes through the same scrub as a daemon event: keys, values, errors.
+  const scrubAll = (v: unknown): unknown =>
+    typeof v === "string"
+      ? scrubText(v)
+      : Array.isArray(v)
+        ? v.map(scrubAll)
+        : v && typeof v === "object"
+          ? Object.fromEntries(Object.entries(v).map(([k, x]) => [scrubText(k), scrubAll(x)]))
+          : v;
+  const print = (o: unknown) => console.log(JSON.stringify(scrubAll(o), null, 2));
+  // The daemon's normalization (config.ts): trimmed, whitespace-only = missing, none in safe mode.
+  const safeMode = env.DELTA_SAFE_MODE === "1";
+  const key = safeMode ? undefined : env.DELTA_JUDGE_KEY?.trim() || undefined;
+  try {
+    if (key) registerSecretValue("DELTA_JUDGE_KEY", key);
+    const fx = load(path, "fixture") as Record<string, unknown>;
+    const rawJudge =
+      fx.judge !== undefined
+        ? typeof fx.judge === "string"
+          ? readFileSync(resolve(fx.judge), "utf8")
+          : JSON.stringify(fx.judge)
+        : env.DELTA_JUDGE_JSON_B64
+          ? Buffer.from(env.DELTA_JUDGE_JSON_B64, "base64").toString("utf8")
+          : readFileSync(resolve("judge.json"), "utf8");
+    const file = parseJudgeFile(rawJudge);
+    const tool = String(fx.tool ?? "");
+    const price =
+      Number(env.DELTA_JUDGE_PRICE_PER_MTOK) > 0 ? Number(env.DELTA_JUDGE_PRICE_PER_MTOK) : 0.042;
+    const spec = file.provider ?? { kind: "typesafe" as const };
+    const chatModel =
+      spec.kind === "chat"
+        ? (spec.model ??
+          env.DELTA_JUDGE_MODEL?.trim() ??
+          env.DELTA_UTILITY_MODEL ??
+          "anthropic/claude-haiku-4.5")
+        : undefined;
+    const provider = chatModel
+      ? chatProvider({ model: chatModel, providers: [], timeoutMs: 0 })
+      : { estimateUsd: (chars: number) => (chars / 3) * (price / 1e6) };
+    const out: Record<string, unknown> = {
+      safe_mode: safeMode ? "ON (DELTA_SAFE_MODE=1: the lane would not exist)" : "off",
+      provider: chatModel ? `chat (${chatModel}, the operator's own providers)` : "typesafe",
+      ...(chatModel
+        ? {}
+        : {
+            egress:
+              env.DELTA_JUDGE_EGRESS === "1"
+                ? "authorized"
+                : "OFF (DELTA_JUDGE_EGRESS is not 1: the lane would not exist)",
+            key: key ? "set" : "MISSING (the lane would not exist)",
+          }),
+      tool_section: file.tool
+        ? { enabled: file.tool.enabled, fields: file.tool.fields, budget: file.tool.budget }
+        : "absent (judge tool not registered)",
+      policies: file.policies.map((p) => `${p.name} on ${p.tool} (${p.mode})`),
+    };
+    const policy = policyFor(file.policies, tool);
+    if (!policy) {
+      out.policy = `none for tool ${JSON.stringify(tool)}: nothing would be judged`;
+      print(out);
+      return 0;
+    }
+    out.policy = policy.name;
+    const args = (typeof fx.args === "object" && fx.args !== null ? fx.args : {}) as Record<
+      string,
+      unknown
+    >;
+    if (!policyApplies(policy, args)) {
+      out.scope = `out (when: ${policy.when?.arg} = ${JSON.stringify(getPath(args, policy.when?.arg ?? "") ?? null)}, the policy judges ${JSON.stringify(policy.when?.matches)}): nothing would be judged`;
+      print(out);
+      return 0;
+    }
+    const prior = Array.isArray(fx.prior_inputs) ? fx.prior_inputs.map(String) : [];
+    const ask = resolveThreadAsk(
+      policy.ask,
+      typeof fx.input === "string" ? fx.input : undefined,
+      prior,
+    );
+    const checksOnly = !Object.keys(policy.questions).length;
+    if (checksOnly) {
+      out.provider = "none needed for this policy (checks only)";
+      delete out.egress;
+      delete out.key;
+    }
+    out.ask = checksOnly
+      ? "none needed (checks only: no judge call)"
+      : (ask ?? "ABSTAIN (skipped: no_ask; the marker did not match, or the input was empty)");
+    const result = load(fx.result, "result");
+    const rows = resolveRows(result, policy);
+    if (rows?.length && !kindMatches(policy, result)) {
+      const kind = getPath(result, policy.kind?.path ?? "");
+      out.rows = `ABSTAIN (skipped: kind; the result declares ${JSON.stringify(kind ?? null)}, the policy judges "${policy.kind?.is}")`;
+      print(out);
+      return 0;
+    }
+    if (!rows) {
+      out.rows = `ABSTAIN (skipped: no rows at ${policy.rows.join(" | ")})`;
+      print(out);
+      return 0;
+    }
+    // No ask and questions to ask: nothing is sent; checks below still decide what they can.
+    const noAsk = ask === undefined && !checksOnly;
+    const capped = Math.max(0, rows.length - policy.max_rows);
+    const inCap = rows.slice(0, policy.max_rows);
+    // The same rule as execution: a row with no resolvable field abstains unsent.
+    const judged = liveRows(policy, inCap).map((i) => inCap[i] as Record<string, unknown>);
+    const sends = !checksOnly && !noAsk;
+    const chars = sends ? outboundChars(policy, ask ?? "", judged) : 0;
+    out.rows = {
+      resolved: rows.length,
+      would_judge: judged.length,
+      empty: inCap.length - judged.length,
+      capped,
+      batch: policy.batch ?? JUDGE_DEFAULTS.batch,
+    };
+    out.requests = checksOnly || noAsk ? 0 : Math.ceil(judged.length / policy.batch);
+    out.outbound = {
+      chars,
+      reserve_usd: sends
+        ? Number(estimateOutbound(provider, policy, ask ?? "", judged).toFixed(6))
+        : 0,
+      ...(chatModel ? {} : { price_per_mtok: price }),
+    };
+    out.threshold = policy.threshold ?? "none (shadow counts nothing)";
+    // A policy written for several tiers names fields that a given tier lacks: informational.
+    // No field matching at all is the failure mode (the judge would decide on nothing).
+    const absent = policy.row_fields.filter((f) => inCap.every((r) => getPath(r, f) === undefined));
+    if (absent.length === policy.row_fields.length)
+      out.warning = "no row_field matches any row on this result: every row would abstain as empty";
+    else if (absent.length) out.fields_absent = absent;
+    if (!checksOnly && !noAsk)
+      out.first_request = buildRequest(policy, ask ?? "", judged.slice(0, policy.batch));
+    if (policy.derive || policy.checks) {
+      const { deriveRow, runChecks } = await import("./judge-checks");
+      out.checks = judged.map((r) => {
+        const derived = deriveRow(r, policy.derive ?? {}, Date.now());
+        return {
+          ...(policy.derive ? { derived } : {}),
+          ...(policy.checks
+            ? { checks: runChecks(r, derived, policy.checks, Object.keys(policy.derive ?? {})) }
+            : {}),
+        };
+      });
+    }
+    print(out);
+    return 0;
+  } catch (e) {
+    console.error(scrubText(`judge test: ${e instanceof Error ? e.message : String(e)}`));
+    return 1;
+  }
+}
+
+/** `delta judge promote <name|path.json>`: print the `promoted` line for a recipe file, i.e. the
+ * hash the operator pins in judge.json (`tool.recipes.promoted`). The file is parsed the way a
+ * run would load it and the hash recomputed from its normalized definition, so what is pinned
+ * is exactly what would run. Nothing is written. */
+export async function cliJudgePromote(argv: string[]): Promise<number> {
+  const { parseRecipeFile, recipeHash, RECIPE_DIR, RECIPE_NAME } = await import("./judge-recipes");
+  const arg = argv[0];
+  if (!arg || argv.includes("--help")) {
+    console.error("usage: delta judge promote <name | path/to/recipe.json>");
+    return 2;
+  }
+  const path = arg.endsWith(".json") ? resolve(arg) : resolve(RECIPE_DIR, `${arg}.json`);
+  const name = path.slice(path.lastIndexOf("/") + 1, -".json".length);
+  if (!RECIPE_NAME.test(name)) {
+    console.error(`judge promote: "${name}" is not a recipe name (${RECIPE_NAME.source})`);
+    return 1;
+  }
+  try {
+    const file = parseRecipeFile(readFileSync(path, "utf8"), name);
+    const hash = recipeHash(file.definition);
+    console.log(
+      JSON.stringify(
+        {
+          recipe: name,
+          purpose: file.purpose,
+          author_run: file.provenance.author_run,
+          hash,
+          pin: { tool: { recipes: { promoted: { [name]: hash } } } },
+        },
+        null,
+        2,
+      ),
+    );
+    return 0;
+  } catch (e) {
+    console.error(`judge promote: ${e instanceof Error ? e.message : String(e)}`);
+    return 1;
+  }
+}
