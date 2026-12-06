@@ -3,6 +3,9 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Manual: publish the dispatched ref to npm when a tag run built everything but could not
+  # publish (0.2.19: the registry refused the stored token). Runs the `npm-only` job alone.
+  workflow_dispatch:
 
 # Least privilege at the workflow level; each job widens only what it needs.
 permissions:
@@ -12,6 +15,7 @@ jobs:
   # Gate: a directly-tagged commit must pass the same checks as a PR, and the tag
   # must match package.json's version, before anything is built or published.
   verify:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -118,3 +122,33 @@ jobs:
           fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  # The same publish, alone, for a ref whose version is not on npm yet. No stored token: npm
+  # trusted publishing (OIDC) identifies this repository and this workflow file. Verbose, because
+  # npm reports a refused token exchange at that level only.
+  npm-only:
+    if: github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.13"
+      - run: bun install --frozen-lockfile
+      - run: bun run lint && bun run typecheck && bun test
+      - run: npm install -g npm@latest
+      - name: Publish, unless this version is already on npm
+        run: |
+          V="$(node -p "require('./package.json').version")"
+          if npm view "@carrara-labs/delta-harness@$V" version >/dev/null 2>&1; then
+            echo "delta-harness@$V already published — nothing to do"
+          else
+            npm publish --provenance --access public --loglevel verbose
+          fi
