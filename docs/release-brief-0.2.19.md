@@ -1,8 +1,8 @@
 # Release brief - Harness 0.2.19
 
-Status: **PUBLISHED 2026-12-06 14:38 UTC as a container image and binaries (tag `v0.2.19`, build
-d3487e2). NOT yet on npm: the publish token was refused; see the last section.** Gate passed on
-the source image (build cc5a78f); post-publish check on the released image passed.
+Status: **PUBLISHED 2026-12-06: container image and binaries at 14:38 UTC (tag `v0.2.19`, build
+d3487e2), npm at 15:22 UTC, site deployed.** Gate passed on the source image (build cc5a78f);
+post-publish check on the released image passed.
 
 ## What is in it
 
@@ -117,11 +117,20 @@ manifest under it is `sha256:82a4a965…15e6`). Each swap changed the image and 
 
 The published image behaves as the source image did.
 
-## What was published, and what was not
+## What was published, and how npm got there
 
-Release run 47661935850: verify, four binaries, the container and the GitHub release succeeded.
-**The npm job failed**: the registry refused the stored publish token (404 on the upload). Every
-version through 0.2.18 was published with that token; npm is removing direct publish for tokens
-of that kind in January 2027. The fix is npm trusted publishing, configured once on npmjs.com
-for this repository and `release.yml`; the workflow already meets its requirements, so the
-failed job can be re-run as it is. Until then npm serves 0.2.18.
+Release run 47661935850 (the tag): verify, four binaries, the container and the GitHub release
+succeeded at 14:38 UTC. **Its npm job failed**: the registry refused the stored publish token
+(404 on the upload). Every version through 0.2.18 was published with that token, and npm is
+removing direct publish for tokens of that kind in January 2027.
+
+npm now publishes by trusted publishing: the package names this repository and `release.yml` as
+its publisher, and the workflow needs no stored secret. `@carrara-labs/delta-harness@0.2.19` was
+published at 15:22 UTC by the manual `npm-only` job of that workflow (run 47666335849, on main
+at d6ad839, whose `src/` is the tag's). The tarball is the one the tag run built: same shasum,
+`8869bd92716d24eabfd26d798cdff9305111d0c7`, with a provenance attestation. The site was deployed
+after it and lists 0.2.19.
+
+For the record, the first three re-runs failed because the publisher entry had not been saved on
+npmjs.com; npm reports that only at verbose level ("OIDC token exchange error - package not
+found") and then falls back to the token, which is why the error looked unchanged.
