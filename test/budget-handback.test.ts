@@ -293,3 +293,45 @@ describe("the closing call's own record", () => {
     expect(calls).toEqual([{ turn: 1 }, { turn: 2 }, { turn: 3 }, { turn: 4 }]);
   });
 });
+
+describe("the closing record is one transaction with the end of the run", () => {
+  test("the stored request carries the tool schemas that were sent, not a recomputed set", async () => {
+    PROFILES.narrow3b = {
+      name: "narrow3b",
+      allowed: "*",
+      pinned: ["work"],
+      budget: { maxSteps: 3, maxTokens: 1_000_000, maxCostUsd: 1 },
+    };
+    const c = counter();
+    const tools: Tools = new Map([
+      ["work", c.tool],
+      ["beacon_finder", { ...c.tool, name: "beacon_finder", description: "finds beacons" }],
+    ]);
+    let n = 0;
+    const deps = makeDeps(
+      async (req) => {
+        n++;
+        if (isClosing(req)) return textResult("closed");
+        return n === 3
+          ? toolCallResult("search_tools", { query: "beacon" }, "s3")
+          : toolCallResult("work", {}, `c${n}`);
+      },
+      tools,
+      { captureCalls: true },
+    );
+    const queue = new Queue(deps);
+    const done = await queue.wait(
+      queue.enqueue({ input: "go", metadata: { profile: "narrow3b" } }).id,
+    );
+    const row = deps.db
+      .query("SELECT request FROM calls WHERE run_id=? AND turn=4")
+      .get(done.id) as { request: string };
+    const names = (
+      JSON.parse(row.request) as { tools: { function: { name: string } }[] }
+    ).tools.map((t) => t.function.name);
+    expect(names).not.toContain("beacon_finder");
+    // Step count, capture and terminal state landed together.
+    expect(done.status).toBe("failed");
+    expect(done.steps).toBe(4);
+  });
+});

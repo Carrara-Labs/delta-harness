@@ -733,7 +733,7 @@ export async function executeRun(
   // Every budget end goes through here, so the three things consumers parse cannot drift apart:
   // status "failed", an error string that begins "budget exhausted", and `incomplete_details`.
   // `said` is the closing call's text; without it the person gets the pointer hand-off.
-  const endOnBudget = (end: BudgetEnd, said?: string): RunRow => {
+  const endOnBudget = (end: BudgetEnd, said?: string, also?: () => void): RunRow => {
     const handoff = exhaustionHandoff(deps, run, committedSelfWrite);
     return finalize(
       deps,
@@ -747,6 +747,7 @@ export async function executeRun(
         // The model's words go to the person as written; the session row also keeps the
         // pointers, because the next run on this session is the one that needs the paths.
         ...(said ? { verbatim: true, transcript: `${said}\n\n${handoff}` } : {}),
+        ...(also ? { also } : {}),
       },
       model,
       usage,
@@ -1387,7 +1388,7 @@ export async function executeRun(
               ...history,
               ...ephemeral.map((m) => ({ ...m, ephemeral: true })),
             ],
-            tools: toolSpecs(tools),
+            tools: specs, // the array that was sent, frozen or not
             reasoning_effort: reasoningEffort ?? null,
             cache_key: run.session_id,
           }),
@@ -1412,17 +1413,18 @@ export async function executeRun(
     // in it is dropped unrun and unpersisted (the model was told tools are closed).
     if (closing) {
       // The call happened and was billed: its step and (when capture is on) its exact request
-      // and response are recorded like any other turn's, just with no tool intents.
-      db.transaction(() => {
+      // and response are recorded like any other turn's, with no tool intents, and in the SAME
+      // transaction as the terminal state. A crash between the two would leave a running run
+      // with an advanced step count and make a second closing call on resume.
+      const said = (result.message.content ?? "").trim();
+      return endOnBudget(closing, said || undefined, () => {
         db.query("UPDATE runs SET steps = ?, last_input = ? WHERE id = ?").run(
           stepCount,
           lastInputTokens,
           run.id,
         );
         saveCapture();
-      })();
-      const said = (result.message.content ?? "").trim();
-      return endOnBudget(closing, said || undefined);
+      });
     }
     const cappedCalls = outputCapped(result.finishReason) ? (result.message.tool_calls ?? []) : [];
     const capResult = (name: string) =>
@@ -2057,6 +2059,8 @@ type Outcome = {
   verbatim?: boolean;
   /** What the session's assistant row holds when it should differ from `user`. */
   transcript?: string;
+  /** Extra writes that must land in the same transaction as the terminal state. */
+  also?: () => void;
 };
 
 /** Which limit ended a run, and the step count at that moment. */
@@ -2110,6 +2114,7 @@ function finalize(
       run.id,
     );
     db.query("UPDATE sessions SET updated_at = ? WHERE id = ?").run(Date.now(), run.session_id);
+    out.also?.();
   })();
   events.emit("run.finished", spine, {
     status,

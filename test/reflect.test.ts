@@ -535,3 +535,95 @@ describe("reflection does not restate or store weather", () => {
     expect(system).not.toContain("the lesson is the retry");
   });
 });
+
+describe("what the reflection is shown, and what a confirmation counts for", () => {
+  const stored = (content: string) => async () =>
+    ok({
+      role: "assistant",
+      content: JSON.stringify({
+        kind: "pitfall",
+        content,
+        proposed_audience: "agent",
+        confidence: 0.8,
+      }),
+    });
+  const secondRun = (db: ReturnType<typeof openDb>) => {
+    const now = Date.now();
+    db.query(
+      "INSERT INTO runs (id, session_id, seq, status, request, created_at) VALUES ('r2','s',2,'done',?,?)",
+    ).run(JSON.stringify({ input: "again" }), now);
+    for (const m of transcript)
+      db.query(
+        "INSERT INTO messages (run_id, session_id, msg, created_at) VALUES ('r2','s',?,?)",
+      ).run(JSON.stringify(m), now);
+    return db.query("SELECT * FROM runs WHERE id='r2'").get() as Parameters<typeof reflect>[1];
+  };
+
+  test("on a shared database, another agent's unbound notes are not shown when isolation is on", async () => {
+    const db = openDb(":memory:");
+    const run = seedDoneRun(db, transcript);
+    const events = new Events(db);
+    // An anonymous (unbound) note lands first.
+    await reflect(
+      { db, events, chat: stored("Vault door code is on the blue card."), tools: new Map() },
+      run,
+      { runId: "r" },
+      ctx,
+    );
+    const shown = async (isolateAgentMemory: boolean) => {
+      let user = "";
+      await reflect(
+        {
+          db,
+          events,
+          chat: async (req: ChatRequest) => {
+            user = String(req.messages[1]?.content);
+            return textResult('{"kind":"none"}');
+          },
+          tools: new Map(),
+          agentId: "agent-b",
+          isolateAgentMemory,
+        },
+        secondRun(db) ?? run,
+        { runId: "r2" },
+        ctx,
+      );
+      db.query("DELETE FROM messages WHERE run_id='r2'").run();
+      db.query("DELETE FROM runs WHERE id='r2'").run();
+      return user;
+    };
+    expect(await shown(false)).toContain("blue card");
+    expect(await shown(true)).not.toContain("blue card");
+  });
+
+  test("a lesson confirmed verbatim by a second run counts as a second occurrence, not a new note", async () => {
+    const db = openDb(":memory:");
+    const run = seedDoneRun(db, transcript);
+    const deps = {
+      db,
+      events: new Events(db),
+      chat: stored("Totals in this ledger exclude tax."),
+      tools: new Map(),
+      agentId: "delta-1",
+    };
+    await reflect(deps, run, { runId: "r" }, ctx);
+    let told = "";
+    await reflect(
+      {
+        ...deps,
+        chat: async (req: ChatRequest) => {
+          told = String(req.messages[1]?.content);
+          return stored("Totals in this ledger exclude tax.")();
+        },
+      },
+      secondRun(db),
+      { runId: "r2" },
+      ctx,
+    );
+    // The model is asked for the exact text, which is what makes the hash match.
+    expect(told).toContain("- Totals in this ledger exclude tax.");
+    expect(told).toContain("exact text");
+    expect(db.query("SELECT count(*) AS n FROM memory").get()).toEqual({ n: 1 });
+    expect(db.query("SELECT count(*) AS n FROM memory_occurrence").get()).toEqual({ n: 2 });
+  });
+});
