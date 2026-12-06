@@ -93,7 +93,7 @@ jobs:
     needs: [verify, binaries]
     permissions:
       contents: read
-      id-token: write # npm provenance attestation via OIDC
+      id-token: write # npm trusted publishing (no stored token) and the provenance attestation
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -107,8 +107,6 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: npm install -g npm@latest # provenance needs a recent npm
       - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       # Companion package: publish only when its (independent) version is new, so a
       # harness-only release doesn't fail trying to re-publish an existing version.
       - name: Publish @carrara-labs/delta-connect
@@ -120,8 +118,6 @@ jobs:
           else
             npm publish --provenance --access public
           fi
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   # The same publish, alone, for a ref whose version is not on npm yet. No stored token: npm
   # trusted publishing (OIDC) identifies this repository and this workflow file. Verbose, because

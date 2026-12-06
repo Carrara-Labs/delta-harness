@@ -27,6 +27,12 @@ image back.
   the notice with the real step count ("Step 87 of 100"). It was shown on one call only. It sits
   last in the request, so nothing cached moves.
 
+### Changed
+- **Releases publish to npm with no stored token.** The release workflows use npm trusted
+  publishing: the package names this repository and workflow as its publisher. The `NPM_TOKEN`
+  secret is no longer read. A manual `npm-only` job publishes a version whose tag run built
+  everything but npm.
+
 ### Fixed
 - **`spawn_subagent` works on a lane with a raised policy or self-file budget.** The child boots
   on the parent's workspace and reads the same POLICY.md and DELTA.md, but was not given
