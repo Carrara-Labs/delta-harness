@@ -55,10 +55,11 @@ export type ReflectDeps = {
 // The do-NOT-distill block is an anti-poisoning list,
 // compressed: those captures harden into self-imposed constraints that outlive their cause.
 const DO_NOT_DISTILL = `Do NOT distill: environment-dependent failures (missing tools, unconfigured credentials — fixable, not durable), negative claims about tools ("X is broken" hardens into a refusal cited long after the fix), a rate or count inferred from this one run, a rewording of an already-stored note (see below), or one-off task narrative.
-Transient faults are weather, not lessons: a timeout, a dropped connection, a rate limit, a slow or failed first attempt that worked when retried. Store neither the failure nor "retry first" (you already retry), in any wording, including as advice not to worry about it. If a transient fault is the only thing that went wrong in this run, reply exactly: {"kind":"none"}`;
+Transient faults are weather, not lessons: a timeout, a dropped connection, a rate limit, a slow or failed first attempt that worked when retried. Store neither the failure nor "retry first" (you already retry), in any wording, including as advice not to worry about it. A run whose only trouble was a transient fault has nothing to distill.`;
 
 const ARTIFACT_SHAPE = `Reply with a JSON object and nothing else:
-{"kind":"learning"|"preference"|"pitfall"|"skill_improvement","content":"<one crisp reusable sentence>","aliases":["<search alias>"],"proposed_audience":"agent"|"task_type"|"org","task_type":"<canonical use-case, only when task_type>","name":"<skill-name, skill_improvement only>","body":"<imperative steps, skill_improvement only>","confidence":0..1}`;
+{"kind":"learning"|"preference"|"pitfall"|"skill_improvement","content":"<one crisp reusable sentence>","aliases":["<search alias>"],"proposed_audience":"agent"|"task_type"|"org","task_type":"<canonical use-case, only when task_type>","name":"<skill-name, skill_improvement only>","body":"<imperative steps, skill_improvement only>","confidence":0..1}
+Always include "confidence": a note without it is discarded.`;
 
 const REFLECT_SYSTEM = `You just finished a task as an operator agent. Reflect on the trajectory and, ONLY if there is something genuinely reusable, distill ONE structured artifact a teammate agent would benefit from next time. Choose the kind by what the insight IS:
 - "learning": a durable FACT (declarative).
@@ -83,7 +84,8 @@ ${DO_NOT_DISTILL}
 ${ARTIFACT_SHAPE}`;
 
 const ARTIFACT_SHAPE_OFF = `Reply with a JSON object and nothing else:
-{"kind":"learning"|"preference"|"pitfall","content":"<one crisp reusable sentence>","aliases":["<search alias>"],"proposed_audience":"agent"|"task_type"|"org","task_type":"<canonical use-case, only when task_type>","confidence":0..1}`;
+{"kind":"learning"|"preference"|"pitfall","content":"<one crisp reusable sentence>","aliases":["<search alias>"],"proposed_audience":"agent"|"task_type"|"org","task_type":"<canonical use-case, only when task_type>","confidence":0..1}
+Always include "confidence": a note without it is discarded.`;
 const withoutSkills = (prompt: string) =>
   prompt
     .replace(ARTIFACT_SHAPE, ARTIFACT_SHAPE_OFF)

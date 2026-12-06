@@ -31,8 +31,9 @@ All notable changes to this project are documented here. The format is based on
   times out on the first attempt, retry first", once per run, in new words each time. Transient
   faults now have their own rule (store nothing), and the reflection is shown the notes already
   stored so it does not restate one. Measured on a small model with a transcript of two timeouts
-  that worked on retry: 6 of 6 reflections stored the false lesson before, 0 of 10 after; a
-  control transcript with a real preference stored 8 of 8 both ways.
+  that worked on retry: 6 of 6 reflections stored the false lesson before, 0 of 12 after; a
+  control transcript with a real preference stored 16 of 16 both ways. A lesson a later run
+  confirms comes back in the stored note's exact words, so it counts as a second occurrence.
 
 ### Added
 - **A nearly full DELTA.md is rewritten shorter by the agent itself.** After a finished run, when
