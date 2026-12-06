@@ -1745,7 +1745,7 @@ curl -sS http://127.0.0.1:8080/healthz
 ```
 
 ```json
-{"ok":true,"version":"0.2.19","build":"optional-commit"}
+{"ok":true,"version":"0.2.20","build":"optional-commit"}
 ```
 
 `build` appears only when `DELTA_BUILD` is set. This endpoint does not test the model, MCP servers, telemetry, or other dependencies. It is liveness and version metadata, not readiness.
@@ -1993,6 +1993,8 @@ Before a production upgrade:
 7. monitor resumed runs and promotion failures
 
 There is no automatic pre-migration snapshot. A rollback after a schema-changing release may require restoring the pre-upgrade database together with a compatible workspace snapshot.
+
+**Upgrading to 0.2.20.** No migration and no configuration change; reversible by swapping the image back. A run that ends on its step limit makes one more model call, for text only, and that text is `output_text` with no `[delta] turn failed:` prefix; the result gains `incomplete_details` (`reason`, `steps`, `max_steps`) while the status (`failed`), the `budget exhausted: ...` error string and the `budget` error event are unchanged. Such a run's stored step count is the limit plus one. With `DELTA_ALLOW_SELF_WRITE=1`, a DELTA.md at 90% of its cap is rewritten shorter after a finished run (only the section under its `Learned` heading; the old file is kept as a revision), which appears as a `model.call` with purpose `self_compact` outside any run. `spawn_subagent` now works on a lane that raises `DELTA_POLICY_MAX_TOKENS`. After the upgrade, look once at what each agent's memory holds: a lane that met a transient fault on an older version may carry a note that a tool "times out, retry first".
 
 **Upgrading to 0.2.19.** No migration and no configuration change; reversible by swapping the image back. Every outbound request except the model provider's (MCP, token refreshes, the exporter, web search and fetch, the control plane) now opens a fresh socket, so a lane woken from a suspend no longer hangs on a connection that died while it slept. Expect one TLS handshake per MCP call.
 

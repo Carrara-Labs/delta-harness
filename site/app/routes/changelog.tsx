@@ -96,11 +96,41 @@ const kindLabel: Record<Kind, string> = {
 // exactly. Update this alongside the root CHANGELOG.md when a release ships.
 const releases: Release[] = [
   {
+    version: "0.2.20",
+    date: "December 6, 2026",
+    iso: "2026-12-06",
+    tagline: "A clean end at the limit, and agents that keep learning.",
+    latest: true,
+    note: "Four things found while 0.2.19 was tested on a real fleet. A run that reaches its step limit hands back in its own words. A nearly full self-file is rewritten shorter by the agent instead of ending its learning. A sub-agent starts on a lane with a raised policy budget. Reflection no longer keeps a transient fault as a lesson. No schema migration; reversible by swapping the image back.",
+    groups: [
+      {
+        kind: "changed",
+        items: [
+          "**A run that reaches its step limit hands back in its own words.** One more model call, for text only, with the same tools on the wire so the cached prefix is read. That text is `output_text`, with no engine prefix. Token and cost limits stay hard: no call is made past them.",
+          "**The near-limit notice stays up.** From 85% of any budget axis, every remaining call carries it with the real step count. It was shown on one call only.",
+        ],
+      },
+      {
+        kind: "added",
+        items: [
+          "**A nearly full DELTA.md is rewritten shorter by the agent itself**, after a finished run, when the file is at 90% of its cap. Only the section under its `Learned` heading can change, and the old file is kept as a revision. Needs `DELTA_ALLOW_SELF_WRITE=1`.",
+          "**`incomplete_details` on the result of a budget end**: which limit, and the step count. The status, the error string and the error event are unchanged.",
+        ],
+      },
+      {
+        kind: "fixed",
+        items: [
+          "**`spawn_subagent` works on a lane with a raised policy or self-file budget.** The child reads the parent's files and now gets the parent's room for them.",
+          "**Reflection no longer stores transient faults as lessons**, and a lesson a later run confirms counts as a second occurrence instead of a reworded copy.",
+        ],
+      },
+    ],
+  },
+  {
     version: "0.2.19",
     date: "December 6, 2026",
     iso: "2026-12-06",
     tagline: "Fresh sockets after a suspend.",
-    latest: true,
     note: "One fix: a lane woken from a suspend no longer hangs on sockets that died while it slept. A pooled socket whose peer closed during the suspend swallowed the request until its timeout, and bypassing the pool once does not evict it, so every request except the model provider's now opens a fresh socket. No schema migration; reversible to 0.2.18 or 0.2.17.",
     groups: [
       {

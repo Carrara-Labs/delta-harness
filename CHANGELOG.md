@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.2.20] - 2026-12-06
+
+Four things found while 0.2.19 was tested on a real fleet. A run that reaches its step limit
+hands back in its own words; a nearly full self-file is rewritten shorter instead of ending the
+agent's learning; a sub-agent starts on a lane with a raised policy budget; and reflection no
+longer keeps a transient fault as a lesson. No schema migration; reversible by swapping the
+image back.
+
 ### Changed
 - **A run that reaches its step limit hands back in its own words.** When the step limit is what
   fired, with tokens and cost still under their caps, the engine makes one more model call for
