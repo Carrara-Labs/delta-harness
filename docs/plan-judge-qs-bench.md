@@ -110,7 +110,10 @@ No `require` rule, no judge tool, no shelf, nothing the agent must write or read
 - An empty filtered page read as "search exhausted"; paging offsets after removals.
 - Refetching removed rows (smaller pages, depth, `_judge.full`), paying twice.
 - Keep/cut rosters (H1, H5) that need the rejected people to explain cuts.
-- Saves and rationales attached to the wrong person after rows shift (`source_indices`).
+- Saves and rationales attached to the wrong person after rows shift. Fixed before any run
+  (2026-10-09): QS saves by row path against the stored, unfiltered page, so filter now replaces
+  a rejected row in place with `{"_removed": "judge"}` instead of splicing; every index holds.
+  Still checked live: every save in the filter arm resolves to the person the agent meant.
 
 ## Budget
 

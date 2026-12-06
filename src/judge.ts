@@ -125,8 +125,8 @@ export type JudgePolicy = {
   reject?: Record<string, number>;
   /** `shadow`: score and record, the result untouched. `tag`: the same judgment, and its verdict
    * is spliced into the result's head before the model reads it (rows untouched, indices only).
-   * `filter`: as tag, and the rejected rows are removed from the list (the untouched result is
-   * kept in an engine-owned file the block names). */
+   * `filter`: as tag, and each rejected row is replaced in place by `REMOVED_ROW`, so indices
+   * hold (the untouched result is kept in an engine-owned file the block names). */
   mode: "shadow" | "tag" | "filter";
   /** Per question, in (0,1). In shadow it only counts `rows_would_filter`. Never empty. */
   threshold?: Record<string, number>;
@@ -341,7 +341,7 @@ export function withRequiredJudge(
     : "";
   const judgeSchema = {
     type: "object",
-    description: `REQUIRED when ${r.when.arg} is one of: ${ops}${r.unless ? ` (unless ${r.unless.arg} <= ${r.unless.lte})` : ""}. The judgment applied to every row that comes back, before you read them. {"recipe": "${r.default}"} is the operator's tested generic question; it does not know THIS ask's rules, so add one yes/no question per rule the ask states (a tenure limit, a required title or tier, a degree year, an exclusion) as "questions" ({id: {instructions}} about \`row\`; 1 to 8, one property each, literal, no arithmetic; they are ADDED to the recipe's, all must be yes, unless "replace": true). A rule that is arithmetic (months in role, a count, a length, a total) goes in "derive" + "checks" instead of a question, and code decides it. ${policy.mode === "filter" ? "Rejected rows are REMOVED from the result (the untouched result is in the file _judge.full)." : "Use _judge to skip reviewing the rows it rejects (they stay in the result, unread)."} "threshold", "reject" and "judge_fields" adapt it too. The result carries _judge with matched / rejected / unknown row indices.${shelfText}${r.hint ? ` ${r.hint}` : ""}`,
+    description: `REQUIRED when ${r.when.arg} is one of: ${ops}${r.unless ? ` (unless ${r.unless.arg} <= ${r.unless.lte})` : ""}. The judgment applied to every row that comes back, before you read them. {"recipe": "${r.default}"} is the operator's tested generic question; it does not know THIS ask's rules, so add one yes/no question per rule the ask states (a tenure limit, a required title or tier, a degree year, an exclusion) as "questions" ({id: {instructions}} about \`row\`; 1 to 8, one property each, literal, no arithmetic; they are ADDED to the recipe's, all must be yes, unless "replace": true). A rule that is arithmetic (months in role, a count, a length, a total) goes in "derive" + "checks" instead of a question, and code decides it. ${policy.mode === "filter" ? 'Each rejected row is replaced in place by {"_removed":"judge"}, so every other row keeps its index and path (the untouched result is in the file _judge.full).' : "Use _judge to skip reviewing the rows it rejects (they stay in the result, unread)."} "threshold", "reject" and "judge_fields" adapt it too. The result carries _judge with matched / rejected / unknown row indices.${shelfText}${r.hint ? ` ${r.hint}` : ""}`,
     properties: {
       recipe: { type: "string", description: "a shelf recipe name" },
       questions: { type: "object", description: "id: {instructions, criteria?}" },
@@ -1030,11 +1030,17 @@ export function tagResult(
 
 // --- the wire ---
 
-/** Filter mode: the same verdict as tag, and the rejected rows are REMOVED from the one row list
- * that resolved (object rows or columnar tuples, kept as they were; the header untouched). A bulk
- * page is a positional contract (one wrapper per requested id), so it is never filtered: the
- * caller falls back to tag. Unknown rows stay. The caller has already written the untouched
- * result to `full` (an engine-owned file) or does not call this at all. */
+/** What a rejected row becomes in filter mode: a marker in its own slot, never a splice. A
+ * producer that addresses rows by position (`output.data[3]`, `refs[k]`, resolved against its
+ * stored, unfiltered copy) must find the same row at the same index after the judge ran. */
+export const REMOVED_ROW = { _removed: "judge" } as const;
+
+/** Filter mode: the same verdict as tag, and each rejected row of the one row list that resolved
+ * (object rows or columnar tuples; the header untouched) is REPLACED IN PLACE by `REMOVED_ROW`,
+ * so every index still names the row it named before. A bulk page is a positional contract (one
+ * wrapper per requested id), so it is never filtered: the caller falls back to tag. Unknown rows
+ * stay. The caller has already written the untouched result to `full` (an engine-owned file) or
+ * does not call this at all. */
 export function filterResult(
   result: string,
   policy: JudgePolicy,
@@ -1093,13 +1099,13 @@ export function filterResult(
       ).verdict,
     );
   }
-  const keep: number[] = [];
-  for (let i = 0; i < at.source.length; i++) if (verdict.get(i) !== "reject") keep.push(i);
   const matched: number[] = [];
+  const rejected: number[] = [];
   const unknown: number[] = [];
-  for (const [vis, orig] of keep.entries())
-    (verdict.get(orig) === "match" ? matched : unknown).push(vis);
-  const removed = at.source.length - keep.length;
+  for (let i = 0; i < at.source.length; i++) {
+    const v = verdict.get(i);
+    (v === "reject" ? rejected : v === "match" ? matched : unknown).push(i);
+  }
   const block = {
     mode: "filter",
     policy: policy.name,
@@ -1107,18 +1113,23 @@ export function filterResult(
     ...(policy.checks ? { checks: Object.keys(policy.checks) } : {}),
     ...(combine ? { combine } : {}),
     rows: at.source.length,
-    kept: keep.length,
-    removed,
+    kept: at.source.length - rejected.length,
+    removed: rejected.length,
     matched,
+    rejected,
     unknown,
-    ...(removed ? { source_indices: keep } : {}),
     full,
-    note: `Rows the judge rejected were removed from the list at ${at.path}; indices refer to the rows now visible; unknown rows were kept; counts elsewhere in the result are unchanged; the untouched result is the file at full.`,
+    note: `Each row the judge rejected in the list at ${at.path} was replaced in place by ${JSON.stringify(REMOVED_ROW)}; every other row keeps its index, so a row is saved or read by the same path as before; unknown rows were kept; counts elsewhere in the result are unchanged; the untouched result is the file at full.`,
   };
-  slot.o[slot.k] = keep.map((i) => at.source[i]);
+  const out = at.source.slice();
+  for (const i of rejected) out[i] = { ...REMOVED_ROW };
+  slot.o[slot.k] = out;
   const text = JSON.stringify({ _judge: block, ...parsed });
   if (text.length > maxTotal) return { reason: "cap" };
-  return { text, counts: { matched: matched.length, rejected: removed, unknown: unknown.length } };
+  return {
+    text,
+    counts: { matched: matched.length, rejected: rejected.length, unknown: unknown.length },
+  };
 }
 
 // --- state assembly ---

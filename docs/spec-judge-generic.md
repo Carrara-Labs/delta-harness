@@ -61,8 +61,9 @@ provider if it measures better), streaming.
 ## 2. Filter mode
 
 `mode: "filter"` on a policy (and so on a required-judge rule's per-call policy). Same
-judgment as tag, same `_judge` block at the head, and the rejected rows are REMOVED from the
-row lists before the agent sees the result. Unknown rows stay. The block reads:
+judgment as tag, same `_judge` block at the head, and each rejected row is replaced in place by
+`{"_removed": "judge"}` before the agent sees the result, so indices hold (as built; the draft
+spliced rows out). Unknown rows stay. The block reads:
 
 ```json
 "_judge": { "mode": "filter", "policy": "...", "threshold": {...}, "rows": 120,
@@ -188,8 +189,10 @@ What differs from the draft above, and why.
 - **Filter.** Only the one row list that resolved is edited, in place (any last path segment,
   indexed or not). A bulk page is NOT filtered (one wrapper per requested id is a positional
   contract): it falls back to tag, and the block's note says why. The draft's `policy.id` and
-  `removed_ids` were cut; the block carries `source_indices` (visible index → original) when
-  rows were removed. The untouched result goes to `judgeSourcePathFor` (its own file beside the
+  `removed_ids` were cut. A rejected row is replaced in place by `{"_removed": "judge"}`, never
+  spliced out: Quick Search saves a person by row path (`output.data[3]`, `refs[k]`) resolved
+  against its stored, unfiltered copy, so a splice would attach a save to the wrong person
+  (Aperture, 2026-10-09). `source_indices` is gone with the splice. The untouched result goes to `judgeSourcePathFor` (its own file beside the
   spill) before any row is removed; the judge tool's `call_id` source reads it first, and a
   filtered call whose file is gone is refused by name rather than re-judged from the survivors.
   A view that cannot stay whole under the result cap, or a source that cannot be written, falls

@@ -24,6 +24,7 @@ import {
   parseJudgeFile,
   projectRow,
   qid,
+  REMOVED_ROW,
   resolveAsk,
   resolveRows,
   tagResult,
@@ -1487,7 +1488,7 @@ describe("filter mode", () => {
     model: "m",
     now: 0,
   });
-  test("removes rejected object rows from the one list that resolved; unknown rows stay; indices are over the visible rows", () => {
+  test("replaces rejected object rows in place in the one list that resolved; unknown rows stay; every index still names its original row", () => {
     const result = JSON.stringify({
       total: 4,
       output: {
@@ -1512,10 +1513,13 @@ describe("filter mode", () => {
     if (!("text" in f)) return;
     const out = JSON.parse(f.text);
     expect(Object.keys(out)[0]).toBe("_judge");
-    expect(out.output.data.map((r: { headline: string }) => r.headline)).toEqual([
-      "PM a",
-      "PM b",
-      "?",
+    // A producer that saves by position (`output.data[2]`, resolved against its stored copy)
+    // still finds the same person: the rejected row is a marker in its own slot, not a splice.
+    expect(out.output.data).toEqual([
+      { headline: "PM a", location: "Paris" },
+      REMOVED_ROW,
+      { headline: "PM b", location: "Paris" },
+      { headline: "?", location: "Nice" },
     ]);
     expect(out.total).toBe(4); // counts elsewhere untouched
     expect(out._judge).toMatchObject({
@@ -1523,11 +1527,12 @@ describe("filter mode", () => {
       rows: 4,
       kept: 3,
       removed: 1,
-      matched: [0, 1],
-      unknown: [2],
-      source_indices: [0, 2, 3],
+      matched: [0, 2],
+      rejected: [1],
+      unknown: [3],
       full: "/spill/x.judge-source.txt",
     });
+    expect(out._judge.source_indices).toBeUndefined();
     expect(f.counts).toEqual({ matched: 2, rejected: 1, unknown: 1 });
   });
   test("columnar tuples are kept whole with their header; bulk pages, an over-cap view, an empty list and a tagged result fall back", () => {
@@ -1550,9 +1555,9 @@ describe("filter mode", () => {
     const f = filterResult(columnar, fp(), d, "/f");
     if (!("text" in f)) throw new Error(f.reason);
     const out = JSON.parse(f.text);
-    expect(out.output.data).toEqual([["PM", "Paris", "extra"]]);
+    expect(out.output.data).toEqual([["PM", "Paris", "extra"], REMOVED_ROW]);
     expect(out.output.data_columns).toEqual(["headline", "location", "untouched"]);
-    // every row rejected: the list is empty and valid
+    // every row rejected: every slot is a marker, the list keeps its length
     const all = filterResult(
       columnar,
       fp(),
@@ -1566,7 +1571,7 @@ describe("filter mode", () => {
       "/f",
     );
     if (!("text" in all)) throw new Error(all.reason);
-    expect(JSON.parse(all.text).output.data).toEqual([]);
+    expect(JSON.parse(all.text).output.data).toEqual([REMOVED_ROW, REMOVED_ROW]);
     expect(JSON.parse(all.text)._judge.kept).toBe(0);
     const bulk = JSON.stringify({
       _bulk: true,
@@ -1601,7 +1606,7 @@ describe("filter mode", () => {
     expect(done.status).toBe("done");
     const out = JSON.parse(seen);
     expect(out._judge).toMatchObject({ mode: "filter", removed: 1, kept: 1, matched: [0] });
-    expect(out.output.data).toEqual([JSON.parse(payload).output.data[0]]);
+    expect(out.output.data).toEqual([JSON.parse(payload).output.data[0], REMOVED_ROW]);
     const journal = deps.db
       .query("SELECT result FROM journal WHERE run_id = ? AND call_id = 'call_f1'")
       .get(done.id) as { result: string };
@@ -1660,19 +1665,22 @@ describe("filter mode on unusual row paths", () => {
     });
     const h = filterResult(hyphen, p, d, "/f");
     if (!("text" in h)) throw new Error(h.reason);
-    expect(JSON.parse(h.text).output["row-data"]).toEqual([{ headline: "PM" }]);
+    expect(JSON.parse(h.text).output["row-data"]).toEqual([{ headline: "PM" }, REMOVED_ROW]);
     const nested: JudgePolicy = { ...p, rows: ["output.pages[0][1]"] };
     const deep = JSON.stringify({
       output: { pages: [[[], [{ headline: "PM" }, { headline: "Eng" }]]] },
     });
     const n = filterResult(deep, nested, d, "/f");
     if (!("text" in n)) throw new Error(n.reason);
-    expect(JSON.parse(n.text).output.pages).toEqual([[[], [{ headline: "PM" }]]]);
+    expect(JSON.parse(n.text).output.pages).toEqual([[[], [{ headline: "PM" }, REMOVED_ROW]]]);
     const indexed = JSON.stringify({
       output: { pages: [[{ headline: "PM" }, { headline: "Eng" }], [{ headline: "x" }]] },
     });
     const i = filterResult(indexed, p, d, "/f");
     if (!("text" in i)) throw new Error(i.reason);
-    expect(JSON.parse(i.text).output.pages).toEqual([[{ headline: "PM" }], [{ headline: "x" }]]);
+    expect(JSON.parse(i.text).output.pages).toEqual([
+      [{ headline: "PM" }, REMOVED_ROW],
+      [{ headline: "x" }],
+    ]);
   });
 });
