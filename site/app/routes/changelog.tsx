@@ -97,8 +97,8 @@ const kindLabel: Record<Kind, string> = {
 const releases: Release[] = [
   {
     version: "0.2.19",
-    date: "September 25, 2026",
-    iso: "2026-09-25",
+    date: "December 6, 2026",
+    iso: "2026-12-06",
     tagline: "Fresh sockets after a suspend.",
     latest: true,
     note: "One fix: a lane woken from a suspend no longer hangs on sockets that died while it slept. A pooled socket whose peer closed during the suspend swallowed the request until its timeout, and bypassing the pool once does not evict it, so every request except the model provider's now opens a fresh socket. No schema migration; reversible to 0.2.18 or 0.2.17.",

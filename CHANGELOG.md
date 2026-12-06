@@ -6,7 +6,7 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
-## [0.2.19] - 2026-09-25
+## [0.2.19] - 2026-12-06
 
 One fix: a lane woken from a suspend no longer hangs on sockets that died while it slept. No
 schema migration; reversible to 0.2.18 or 0.2.17 by swapping the image back.
