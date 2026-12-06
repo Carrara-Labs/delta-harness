@@ -335,3 +335,17 @@ describe("the closing record is one transaction with the end of the run", () => 
     expect(done.steps).toBe(4);
   });
 });
+
+describe("an ephemeral run's closing call", () => {
+  test("is told nothing is kept, instead of being promised that saved work survives", async () => {
+    const { queue, seen } = setup((req, n) =>
+      isClosing(req) ? textResult("Totals: 3 units.") : toolCallResult("work", {}, `c${n}`),
+    );
+    await queue.wait(
+      queue.enqueue({ input: "go", store: false, metadata: { profile: "steps3" } }).id,
+    );
+    const closing = tailText(seen[3] as ChatRequest);
+    expect(closing).toContain("Nothing from this run is kept");
+    expect(closing).not.toContain("stays saved");
+  });
+});

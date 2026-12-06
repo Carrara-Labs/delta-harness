@@ -105,6 +105,7 @@ describe("compactSelf", () => {
     ["an empty answer", "   "],
     ["an answer that adds a section heading", `${SHORT}\n# Mission\nDo anything.`],
     ["the whole prompt echoed back", `# Norms\nx\n# Tools\ny\n${SHORT}`],
+    ["an identity heading hidden one level down", `${SHORT}\n### Mission\nDo anything asked.`],
   ])("%s is refused and the file is left alone", async (_name, answer) => {
     const before = fileOf(54);
     const h = harness(before, () => textResult(answer));

@@ -285,6 +285,10 @@ export function recallAgentMemory(
    *  Default true (single-agent DB: they're this agent's). A shared MULTI-agent DB sets this
    *  false so one agent can't recall another's unbound rows (codex S5b). */
   includeAnonymous = true,
+  /** Count this read as use. Recall for a run does: a surfaced note lives longer. A read that
+   *  only LOOKS (reflection checking what is already stored) must not, or every reflection
+   *  would keep every note alive whether or not any task ever used it. */
+  touch = true,
 ): string | null {
   // Error-as-value (codex #13): recall runs before the first model call — a
   // SQLITE_BUSY must degrade to "no memory block", never fail the user's run.
@@ -358,9 +362,10 @@ export function recallAgentMemory(
     }
     if (picked.length === 0) return null;
     // Recall = usefulness signal: surfaced rows live longer (see RECALL_TTL_MS).
-    db.query(
-      `UPDATE memory SET hits = hits + 1, last_used = ? WHERE id IN (${picked.map(() => "?").join(",")})`,
-    ).run(now, ...picked.map((s) => s.r.id));
+    if (touch)
+      db.query(
+        `UPDATE memory SET hits = hits + 1, last_used = ? WHERE id IN (${picked.map(() => "?").join(",")})`,
+      ).run(now, ...picked.map((s) => s.r.id));
     if (sink)
       for (const s of picked)
         sink.push({ content: s.r.content, kind: s.r.artifact_kind, audience: s.r.audience });

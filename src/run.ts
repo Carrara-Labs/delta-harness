@@ -948,7 +948,11 @@ export async function executeRun(
     if (closing)
       ephemeral.push({
         role: "user",
-        content: `# Budget\nThis run has reached its step limit (${closing.details.steps} of ${b.maxSteps}). Tools are closed: a tool call made now will not run. Reply in plain text with the hand-back: what is finished, what is not, and where to pick up. Everything already saved stays saved.`,
+        content: `# Budget\nThis run has reached its step limit (${closing.details.steps} of ${b.maxSteps}). Tools are closed: a tool call made now will not run. Reply in plain text with the hand-back: what is finished, what is not, and where to pick up. ${
+          isEphemeral(run)
+            ? "Nothing from this run is kept once it ends, files and notes included, so put every result that matters in this reply."
+            : "Everything already saved stays saved."
+        }`,
       });
     else if (budgetFrac >= 0.85)
       ephemeral.push({
@@ -1937,6 +1941,17 @@ async function execCall(
 const HANDOFF_CAP_BYTES = 10_240;
 const HANDOFF_MAX_PER_FAMILY = 20;
 
+/** store:false with no idempotency key: the queue wipes this run's transcript, spill and
+ *  research right after it settles, so nothing a hand-back points at would still exist. */
+function isEphemeral(run: RunRow): boolean {
+  try {
+    const req = JSON.parse(run.request) as RunRequest;
+    return req.store === false && !req.idempotency_terminal;
+  } catch {
+    return false;
+  }
+}
+
 function exhaustionHandoff(deps: Deps, run: RunRow, committedSelfWrite: boolean): string {
   const parts: string[] = ["This run hit its budget before finishing. Nothing below was lost."];
   try {
@@ -1951,12 +1966,7 @@ function exhaustionHandoff(deps: Deps, run: RunRow, committedSelfWrite: boolean)
         ),
       );
   } catch {}
-  let ephemeral = false;
-  try {
-    const req = JSON.parse(run.request) as RunRequest;
-    ephemeral = req.store === false && !req.idempotency_terminal;
-  } catch {}
-  if (ephemeral) {
+  if (isEphemeral(run)) {
     parts.push("Intermediate results were not retained (this was an ephemeral turn).");
   } else {
     try {

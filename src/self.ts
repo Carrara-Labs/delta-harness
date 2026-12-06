@@ -280,7 +280,10 @@ export async function compactSelf(
       !notes ||
       size(next) > cap * COMPACT_ACCEPT ||
       looksLikeSpineEcho(notes) ||
-      notes.split("\n").some((l) => closesSection(l, part.level))
+      notes.split("\n").some((l) => closesSection(l, part.level)) ||
+      // A deeper heading such as `### Mission` would pass the line above and still be read
+      // back as identity. Whatever the notes say, the parsed identity must not move.
+      JSON.stringify(parseCharterMarkdown(next)) !== JSON.stringify(parseCharterMarkdown(raw))
     )
       return false;
     if (!writeSelf(deps.db, ws, next, cap, raw).ok) return false;

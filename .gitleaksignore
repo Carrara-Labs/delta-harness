@@ -7,3 +7,8 @@
 # scans full history, so the original commit still matches.
 fa77b23034b26c78dfdad72d2537ea6888658974:test/vault-http.test.ts:generic-api-key:9
 fa77b23034b26c78dfdad72d2537ea6888658974:test/vault.test.ts:generic-api-key:15
+#
+# A made-up run token inside a test transcript ("abc.<digits>.zzz"), committed in ad977cb. It
+# exists so the scrubber has something token-shaped to find. The scan has failed on it since
+# 0.2.18.
+ad977cb01b9b7c3f08e61f3b1d2568f6d43bdae1:test/long-horizon.test.ts:generic-api-key:763

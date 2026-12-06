@@ -627,3 +627,45 @@ describe("what the reflection is shown, and what a confirmation counts for", () 
     expect(db.query("SELECT count(*) AS n FROM memory_occurrence").get()).toEqual({ n: 2 });
   });
 });
+
+describe("looking at stored notes is not using them", () => {
+  test("a reflection that stores nothing leaves every note's hits and last_used alone", async () => {
+    const db = openDb(":memory:");
+    const run = seedDoneRun(db, transcript);
+    const events = new Events(db);
+    await reflect(
+      {
+        db,
+        events,
+        chat: async () =>
+          ok({
+            role: "assistant",
+            content:
+              '{"kind":"pitfall","content":"Totals here exclude tax.","proposed_audience":"agent","confidence":0.8}',
+          }),
+        tools: new Map(),
+        agentId: "delta-1",
+      },
+      run,
+      { runId: "r" },
+      ctx,
+    );
+    db.query("UPDATE memory SET last_used = 1000, hits = 0").run();
+    await reflect(
+      {
+        db,
+        events,
+        chat: async () => textResult('{"kind":"none"}'),
+        tools: new Map(),
+        agentId: "delta-1",
+      },
+      run,
+      { runId: "r" },
+      ctx,
+    );
+    expect(db.query("SELECT hits, last_used FROM memory").get()).toEqual({
+      hits: 0,
+      last_used: 1000,
+    });
+  });
+});
