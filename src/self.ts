@@ -265,7 +265,7 @@ export async function compactSelf(
       },
       {
         role: "user",
-        content: `Your identity, for reference only (do not repeat it):\n\n${part.head}\nYour Learned notes as they stand:\n\n${part.notes}\n\n---\nThe notes are ${have} bytes. They must come down to at most ${room} bytes, about ${Math.round((room / have) * 100)}% of what they are now. That is a hard limit, not a goal.\nFirst merge duplicates and drop what is stale, was a one-off, or is already said by another line or by your identity. If that is not enough, and it may not be, choose: keep whole the lessons you would most regret losing, and drop the others entirely. A dropped lesson costs less than every lesson blurred. Stay close to the original wording of what you keep: do not invent, generalise or soften.\nReply with the new notes only, in the same format, with no heading and no preamble.`,
+        content: `Your identity, for reference only (do not repeat it):\n\n${part.head}\nYour Learned notes as they stand:\n\n${part.notes}\n\n---\nThe notes are ${have} bytes. They must come down to at most ${room} bytes, about ${Math.round((room / have) * 100)}% of what they are now. That is a hard limit, not a goal.\nFirst merge duplicates and drop what is stale, was a one-off, or is already said by another line or by your identity. If that is not enough, and it may not be, choose: keep whole the lessons you would most regret losing, and drop the others entirely. What you cannot work out again comes first: an exact name, an argument or request shape, a number, a limit you found by failing. A principle your identity already states comes last. A dropped lesson costs less than every lesson blurred. Stay close to the original wording of what you keep: do not invent, generalise or soften.\nReply with the new notes only, in the same format, with no heading and no preamble.`,
       },
     ];
     // Why the answer cannot be written, or null. Two tries: a model cannot count bytes, so when
@@ -301,7 +301,7 @@ export async function compactSelf(
         { role: "assistant", content: notes },
         {
           role: "user",
-          content: `That is ${size(notes)} bytes; the limit is ${room}. Drop whole lessons until it fits, keeping the ones you would most regret losing. Reply with the notes only.`,
+          content: `That is ${size(notes)} bytes; the limit is ${room}. Drop whole lessons until it fits: principles first, exact names, shapes and numbers last. Reply with the notes only.`,
         },
       );
     }
