@@ -6,6 +6,24 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+- **A run that reaches its step limit hands back in its own words.** When the step limit is what
+  fired, with tokens and cost still under their caps, the engine makes one more model call for
+  text only: what is finished, what is not, where to pick up. The call carries the same tools as
+  the one before it, so the cached prefix is read, not rebuilt; a tool call in the answer is
+  dropped unrun. That text is `output_text`, without the `[delta] turn failed:` prefix. If the
+  call fails or returns no text, the pointer hand-off is returned as before. Token and cost
+  limits stay hard: no call is made past them. Caveat: a run that ends on its step limit now
+  makes one model call more than `maxSteps`.
+- **The near-limit notice stays up.** From 85% of any budget axis, every remaining call carries
+  the notice with the real step count ("Step 87 of 100"). It was shown on one call only. It sits
+  last in the request, so nothing cached moves.
+
+### Added
+- **`incomplete_details` on the result of a budget end**: `{ reason: "max_steps" | "max_tokens" |
+  "max_cost", steps, max_steps }`. The run status (`failed`), the error string (`budget
+  exhausted: ...`) and the `budget` error event are unchanged, so nothing that parses them breaks.
+
 ## [0.2.19] - 2026-09-25
 
 One fix: a lane woken from a suspend no longer hangs on sockets that died while it slept. No

@@ -19,7 +19,7 @@ import { expandImageMarkers } from "./files";
 import { hydrate, type RecalledMemory, recallAgentMemory } from "./hydrate";
 import type { Policy } from "./policy";
 import { renderPolicy } from "./policy";
-import { getProfile, grantSelfWrite, SAFE_FLOOR } from "./profiles";
+import { type Budget, getProfile, grantSelfWrite, SAFE_FLOOR } from "./profiles";
 import { renderTemplate, turnVars } from "./promptcontext";
 import type {
   AssistantMsg,
@@ -723,7 +723,31 @@ export async function executeRun(
   // Persistent across compaction (which deactivates rows) AND restarts, so the
   // maxSteps guard can't reset and the compaction trigger survives resume.
   let stepCount = run.steps;
-  let budgetWarned = false; // one-shot: the ~85% wrap-up nudge is shown once, not every step
+  // Set when the STEP limit fires with tokens and cost still under their caps: the loop makes one
+  // more model call, for the hand-back text only, then ends. Process-local; a resume re-derives it.
+  let closing: BudgetEnd | null = null;
+  // Every budget end goes through here, so the three things consumers parse cannot drift apart:
+  // status "failed", an error string that begins "budget exhausted", and `incomplete_details`.
+  // `said` is the closing call's text; without it the person gets the pointer hand-off.
+  const endOnBudget = (end: BudgetEnd, said?: string): RunRow => {
+    const handoff = exhaustionHandoff(deps, run, committedSelfWrite);
+    return finalize(
+      deps,
+      run,
+      spine,
+      "failed",
+      {
+        user: said ?? handoff,
+        diagnostic: selfWriteNote(end.why),
+        incomplete: end.details,
+        // The model's words go to the person as written; the session row also keeps the
+        // pointers, because the next run on this session is the one that needs the paths.
+        ...(said ? { verbatim: true, transcript: `${said}\n\n${handoff}` } : {}),
+      },
+      model,
+      usage,
+    );
+  };
   let lastInputTokens = run.last_input;
   // Byte-estimate of the request the last model call actually sent — paired with lastInputTokens
   // (the provider's REAL gross input for it) to project the next call's size (W2/S7). In-memory
@@ -812,17 +836,16 @@ export async function executeRun(
     // only the non-cached prompt + output, matching what actually costs.
     const billed = Math.max(0, usage.input - usage.cacheRead) + usage.output;
     if (stepCount >= b.maxSteps || billed >= b.maxTokens || usage.costUsd >= b.maxCostUsd) {
+      // Already closing means the closing call itself looped back here (an overflow retry):
+      // one attempt is the whole allowance.
+      if (closing) return endOnBudget(closing);
       const why = `budget exhausted: ${stepCount}/${b.maxSteps} steps, ${billed}/${b.maxTokens} tokens, $${usage.costUsd.toFixed(4)}/$${b.maxCostUsd}`;
       events.emit("error", spine, { "error.type": "budget", message: why });
-      return finalize(
-        deps,
-        run,
-        spine,
-        "failed",
-        { user: exhaustionHandoff(deps, run, committedSelfWrite), diagnostic: selfWriteNote(why) },
-        model,
-        usage,
-      );
+      const end = { why, details: budgetDetails(b, stepCount, billed, usage.costUsd) };
+      // Tokens and cost are hard caps: nothing more is spent past them. The step limit is a
+      // loop bound, so one more call, for words only, is what turns a stop into a hand-back.
+      if (end.details.reason !== "max_steps") return endOnBudget(end);
+      closing = end;
     }
 
     // Build the turn's STABLE parts once — the spine, the ephemeral blocks, and the tool
@@ -903,23 +926,31 @@ export async function executeRun(
           4_000,
         ),
       });
-    // Budget self-awareness (0.2.7): a coarse "near the cap, wrap up" nudge once any axis crosses
-    // ~85%. Ephemeral (rebuilt each turn, never persisted) and QUALITATIVE — not a raw counter,
-    // which is gameable and no rival ships one — so it only ever rides the last stretch of a run.
+    // Budget self-awareness: once any axis crosses ~85%, every remaining call carries a "near the
+    // limit, wrap up" block with the real step count. It was a one-shot until 0.2.20, and field
+    // traces showed what that did: the model saw it on one call, then spent calls 86-100 as if
+    // nothing had been said. Ephemeral (rebuilt each turn, never persisted) and LAST in the
+    // request, so it costs a few uncached tokens per call and moves nothing that is cached.
     // Reuses the same billed/step/cost figures as the budget guard above.
     const budgetFrac = Math.max(
       b.maxSteps > 0 ? stepCount / b.maxSteps : 0,
       b.maxTokens > 0 ? billed / b.maxTokens : 0,
       b.maxCostUsd > 0 ? usage.costUsd / b.maxCostUsd : 0,
     );
-    if (budgetFrac >= 0.85 && !budgetWarned) {
-      budgetWarned = true; // one-shot — repeating it just moves the cache tail every step
+    if (closing)
       ephemeral.push({
         role: "user",
-        content:
-          "# Budget\nYou are near this run's budget limit. Wrap up now: finish what is already in flight, deliver your best answer with what you have, and do not start new lines of work.",
+        content: `# Budget\nThis run has reached its step limit (${closing.details.steps} of ${b.maxSteps}). Tools are closed: a tool call made now will not run. Reply in plain text with the hand-back: what is finished, what is not, and where to pick up. Everything already saved stays saved.`,
       });
-    }
+    else if (budgetFrac >= 0.85)
+      ephemeral.push({
+        role: "user",
+        content: `# Budget\n${
+          b.maxSteps > 0 && stepCount / b.maxSteps >= 0.85
+            ? `Step ${stepCount + 1} of ${b.maxSteps}.`
+            : `${Math.round(budgetFrac * 100)}% of this run's budget is used.`
+        } You are near this run's limit. Wrap up now: finish what is already in flight, send or save what you have already decided, deliver your best answer with what you have, and do not start new lines of work.`,
+      });
     const specs = toolSpecs(tools);
     const nonHistory: ChatMsg[] = [{ role: "system", content: system }, ...ephemeral];
 
@@ -982,21 +1013,17 @@ export async function executeRun(
         // The summary is a real model call — re-run the budget guard before the main call, or a
         // summary could exhaust the budget and we'd still spend on the frontier model (codex).
         const billed2 = Math.max(0, usage.input - usage.cacheRead) + usage.output;
-        if (stepCount >= b.maxSteps || billed2 >= b.maxTokens || usage.costUsd >= b.maxCostUsd) {
+        // While closing, the step axis is past its limit by design; only the hard caps can stop
+        // the closing call (a charged summary just now may have crossed one).
+        const overHard = billed2 >= b.maxTokens || usage.costUsd >= b.maxCostUsd;
+        if (closing ? overHard : stepCount >= b.maxSteps || overHard) {
+          if (closing) return endOnBudget(closing);
           const why = `budget exhausted (post-compaction): ${stepCount}/${b.maxSteps} steps, ${billed2}/${b.maxTokens} tokens, $${usage.costUsd.toFixed(4)}/$${b.maxCostUsd}`;
           events.emit("error", spine, { "error.type": "budget", message: why });
-          return finalize(
-            deps,
-            run,
-            spine,
-            "failed",
-            {
-              user: exhaustionHandoff(deps, run, committedSelfWrite),
-              diagnostic: selfWriteNote(why),
-            },
-            model,
-            usage,
-          );
+          return endOnBudget({
+            why,
+            details: budgetDetails(b, stepCount, billed2, usage.costUsd),
+          });
         }
         if (cu.shrank) {
           history = activeSessionMessages(db, run.session_id); // re-fetch the shrunken history
@@ -1122,6 +1149,9 @@ export async function executeRun(
     if (!result.ok) {
       if (result.aborted)
         return finalize(deps, run, spine, "cancelled", { user: "cancelled" }, model, usage);
+      // The closing call is a courtesy: when it fails, the run still ends on its budget, with the
+      // pointer hand-off, never as a provider error and never with a retry past the limit.
+      if (closing) return endOnBudget(closing);
       // Context overflow is recoverable, not fatal: a big tool result or a long history blew the
       // window. Force a compaction and retry the SAME turn ONCE rather than terminal-failing an
       // hours-long task. Only retry if compaction actually shed tokens (else we'd re-overflow).
@@ -1363,6 +1393,12 @@ export async function executeRun(
           }),
         }
       : null;
+    // The closing call ends the run whatever it returned. Its text is the hand-back; a tool call
+    // in it is dropped unrun and unpersisted (the model was told tools are closed).
+    if (closing) {
+      const said = (result.message.content ?? "").trim();
+      return endOnBudget(closing, said || undefined);
+    }
     const cappedCalls = outputCapped(result.finishReason) ? (result.message.tool_calls ?? []) : [];
     const capResult = (name: string) =>
       `[tool error] output cap (${result.finishReason}) may have truncated '${name}'; ` +
@@ -1957,13 +1993,17 @@ export function responsePayload(
   text: string,
   model: string,
   usage: Usage,
+  extra: { incomplete?: IncompleteDetails; verbatim?: boolean } = {},
 ) {
-  const outputText = status === "done" ? text : `[delta] turn ${status}: ${text}`;
+  const outputText = status === "done" || extra.verbatim ? text : `[delta] turn ${status}: ${text}`;
   return {
     id: run.id,
     object: "response" as const,
     model: model || "delta",
     status: status === "done" ? "completed" : status,
+    // A run that ended on its budget says which limit, as a field (the OpenAI Responses name).
+    // Absent on every other end, so nothing that reads this payload today sees a new key.
+    ...(extra.incomplete ? { incomplete_details: extra.incomplete } : {}),
     output_text: outputText,
     output: [
       {
@@ -1987,7 +2027,35 @@ export function responsePayload(
  *  Split so a budget failure can carry the D-9 handoff to the user while the counters stay
  *  where operators look. Mandatory at every call site — a bare string landing in the wrong
  *  field is the exact confusion this shape exists to prevent. */
-type Outcome = { user: string; diagnostic?: string };
+type Outcome = {
+  user: string;
+  diagnostic?: string;
+  /** A budget end: which limit fired. Lands on the payload as `incomplete_details`. */
+  incomplete?: IncompleteDetails;
+  /** `user` is the model's own closing text: no "[delta] turn failed:" prefix on it. */
+  verbatim?: boolean;
+  /** What the session's assistant row holds when it should differ from `user`. */
+  transcript?: string;
+};
+
+/** Which limit ended a run, and the step count at that moment. */
+export type IncompleteDetails = {
+  reason: "max_steps" | "max_tokens" | "max_cost";
+  steps: number;
+  max_steps: number;
+};
+type BudgetEnd = { why: string; details: IncompleteDetails };
+/** The hard caps win the label: a run past its tokens or cost gets no closing call. */
+const budgetDetails = (
+  b: Budget,
+  steps: number,
+  billed: number,
+  costUsd: number,
+): IncompleteDetails => ({
+  reason: billed >= b.maxTokens ? "max_tokens" : costUsd >= b.maxCostUsd ? "max_cost" : "max_steps",
+  steps,
+  max_steps: b.maxSteps,
+});
 
 function finalize(
   deps: Deps,
@@ -1999,7 +2067,7 @@ function finalize(
   usage: Usage,
 ): RunRow {
   const { db, events } = deps;
-  const payload = responsePayload(run, status, out.user, model, usage);
+  const payload = responsePayload(run, status, out.user, model, usage, out);
   const outputText = payload.output_text;
   db.transaction(() => {
     if (status !== "done") {
@@ -2008,7 +2076,7 @@ function finalize(
       db.query(
         "UPDATE messages SET active = 0 WHERE run_id = ? AND json_extract(msg, '$.role') != 'user'",
       ).run(run.id);
-      insertMessage(db, run, { role: "assistant", content: outputText });
+      insertMessage(db, run, { role: "assistant", content: out.transcript ?? outputText });
     }
     db.query(
       "UPDATE runs SET status = ?, result = ?, error = ?, usage = ?, finished_at = ? WHERE id = ?",
