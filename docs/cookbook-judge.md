@@ -151,11 +151,12 @@ Tag mode:
             "rows": 4, "matched": [0], "rejected": [1, 2], "unknown": [3], "note": "..."}, "output": {...}}
 ```
 
-Filter mode (indices are over the rows now visible; `source_indices` maps them back):
+Filter mode (each rejected row is replaced in place by `{"_removed": "judge"}`, so every index
+still names its original row and a save by path, `tickets[3]`, finds the same row as before):
 
 ```json
 {"_judge": {"mode": "filter", "policy": "tickets", "rows": 4, "kept": 2, "removed": 2,
-            "matched": [0, 1], "unknown": [], "source_indices": [0, 3],
+            "matched": [0, 3], "rejected": [1, 2], "unknown": [],
             "full": "<workspace>/.delta/spill/<run>.<call>.judge-source.txt", "note": "..."}, "tickets": [...]}
 ```
 

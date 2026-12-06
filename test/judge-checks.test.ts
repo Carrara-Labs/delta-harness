@@ -564,6 +564,6 @@ describe("codex round 49", () => {
     expect(Object.keys(props.judge?.properties ?? {})).toEqual(
       expect.arrayContaining(["derive", "checks", "reject", "replace", "combine"]),
     );
-    expect(props.judge?.description).toContain("REMOVED");
+    expect(props.judge?.description).toContain('replaced in place by {"_removed":"judge"}');
   });
 });
