@@ -20,6 +20,16 @@ All notable changes to this project are documented here. The format is based on
   last in the request, so nothing cached moves.
 
 ### Added
+- **A nearly full DELTA.md is rewritten shorter by the agent itself.** After a finished run, when
+  the file is at 90% of its cap or over it, the agent's own model rewrites its Learned notes to
+  bring the file to about 60%: duplicates merged, stale lines dropped. Only the section under the
+  first `Learned` heading can change; the identity above it and any section after it are kept
+  byte for byte. The old file is kept as a revision, a `remember` that lands meanwhile wins, and
+  an answer that is empty, not short enough or shaped like a section is dropped. It runs in the
+  background, only when `DELTA_ALLOW_SELF_WRITE=1`, and is skipped when the file has no Learned
+  section or the operator's own text leaves no room. Events: a `model.call` with purpose
+  `self_compact`, then `self.compacted` with the sizes. Caveat: one model call outside any run's
+  budget, once per fill of the file.
 - **`incomplete_details` on the result of a budget end**: `{ reason: "max_steps" | "max_tokens" |
   "max_cost", steps, max_steps }`. The run status (`failed`), the error string (`budget
   exhausted: ...`) and the `budget` error event are unchanged, so nothing that parses them breaks.

@@ -13,6 +13,8 @@
 import type { Database } from "bun:sqlite";
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { type Events, emitUtilityCall, type Spine } from "./events";
+import type { ChatRequest, ModelResult } from "./provider";
 import { elide } from "./tools";
 
 export type Charter = { persona?: string; mission?: string; success?: string };
@@ -180,6 +182,101 @@ export function writeSelf(
   // must not evict a good old revision via retention pruning.
   if (before) snapshot(db, before);
   return { ok: true, bytes, landed: content };
+}
+
+/** The Learned section of a DELTA.md: everything under the first `Learned` heading, up to the
+ * next heading of the same or a higher level. `head` ends with the heading line; `tail` starts
+ * at that next heading (empty when Learned is the last section). */
+function splitLearned(
+  raw: string,
+): { head: string; notes: string; tail: string; level: number } | null {
+  const lines = raw.split("\n");
+  const at = lines.findIndex((l) => /^#{1,4}\s*learned\b/i.test(l));
+  if (at < 0) return null;
+  const level = (lines[at] as string).match(/^#+/)?.[0].length ?? 1;
+  const rest = lines.slice(at + 1);
+  const end = rest.findIndex((l) => new RegExp(`^#{1,${level}}\\s`).test(l));
+  return {
+    head: `${lines.slice(0, at + 1).join("\n")}\n`,
+    notes: (end < 0 ? rest : rest.slice(0, end)).join("\n"),
+    tail: end < 0 ? "" : rest.slice(end).join("\n"),
+    level,
+  };
+}
+
+const COMPACT_AT = 0.9; // of the cap: the line the self.pressure warning already draws
+const COMPACT_TO = 0.6; // the target, so one rewrite buys many runs of room to learn
+const COMPACT_ACCEPT = 0.8; // an answer that leaves the file above this did not do the job
+/** Files a rewrite was already tried on, by content hash: a file the model cannot shrink must
+ * not cost a call after every run. Process-local; a restart tries once more. */
+const compactTried = new Set<string>();
+
+/** A nearly full DELTA.md refuses every `remember`, and one pushed over the cap from outside is
+ * cut in the middle of every prompt: either way the agent has stopped learning. After a run, the
+ * agent's own model rewrites its Learned notes shorter. Three limits hold by construction: only
+ * the Learned section can change (the identity above it and any section after it are
+ * reassembled byte for byte); the write goes through `writeSelf` with the file it read as base,
+ * so a `remember` that landed meanwhile wins and the old version is kept as a revision; and an
+ * answer that is empty, not short enough, or shaped like a section or a whole prompt is dropped.
+ * Returns whether the file was rewritten. Background, best-effort: it never throws. */
+export async function compactSelf(
+  deps: {
+    db: Database;
+    events: Events;
+    chat: (req: ChatRequest) => Promise<ModelResult>;
+    workspace: string;
+    selfMaxBytes?: number;
+  },
+  spine: Spine,
+): Promise<boolean> {
+  try {
+    const cap = deps.selfMaxBytes ?? 3200;
+    const ws = resolve(deps.workspace);
+    const size = (s: string) => Buffer.byteLength(s, "utf8");
+    const raw = currentSelf(ws);
+    if (size(raw) < cap * COMPACT_AT || size(raw) > 1_000_000) return false;
+    const part = splitLearned(raw);
+    if (!part) return false;
+    // What the notes may weigh for the whole file to land on the target. No room means the
+    // operator's own text fills the file: a config problem no rewrite of the notes can fix.
+    const room = Math.floor(cap * COMPACT_TO) - size(part.head) - size(part.tail);
+    if (room < 200 || room >= size(part.notes)) return false;
+    const key = String(Bun.hash(raw));
+    if (compactTried.has(key)) return false;
+    if (compactTried.size > 100) compactTried.clear();
+    compactTried.add(key);
+
+    const result = await deps.chat({
+      messages: [
+        {
+          role: "system",
+          content:
+            "You are rewriting the Learned notes in your own DELTA.md, the file that rides in every prompt you get. It is nearly full, so you cannot learn anything new until the notes are shorter.",
+        },
+        {
+          role: "user",
+          content: `Your identity, for reference only (do not repeat it):\n\n${part.head}\nYour Learned notes as they stand:\n\n${part.notes}\n\n---\nRewrite the notes in at most ${room} bytes. Keep every lesson that would still change what you do. Merge duplicates and near-duplicates into one line. Drop what is stale, was a one-off, or is already said by another line or by your identity. Stay close to the original wording of what you keep: do not invent, generalise or soften. Reply with the new notes only, in the same format, with no heading and no preamble.`,
+        },
+      ],
+      maxTokens: Math.ceil(room / 2) + 256,
+    });
+    emitUtilityCall(deps.events, spine, "self_compact", result);
+    if (!result.ok) return false;
+    const notes = (result.message.content ?? "").trim();
+    const next = `${part.head}${notes}\n${part.tail ? `\n${part.tail}` : ""}`;
+    if (
+      !notes ||
+      size(next) > cap * COMPACT_ACCEPT ||
+      looksLikeSpineEcho(notes) ||
+      notes.split("\n").some((l) => new RegExp(`^#{1,${part.level}}\\s`).test(l))
+    )
+      return false;
+    if (!writeSelf(deps.db, ws, next, cap, raw).ok) return false;
+    deps.events.emit("self.compacted", spine, { before: size(raw), bytes: size(next), cap });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export type Revision = { id: number; ts: number; content: string };

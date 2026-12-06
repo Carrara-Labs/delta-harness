@@ -89,7 +89,7 @@ export class Events {
 
 /** The four purposes a UTILITY-lane (cheap-model) call can serve. Closed set: it is exported as a
  *  telemetry attribute, so it must not become free text. */
-export type UtilityPurpose = "summary" | "research" | "reflection" | "eval_judge";
+export type UtilityPurpose = "summary" | "research" | "reflection" | "eval_judge" | "self_compact";
 
 /** Emit a `model.call` for a utility-lane call (S3, 0.2.13).
  *

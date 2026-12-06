@@ -16,6 +16,7 @@ import {
   rid,
   zeroUsage,
 } from "./run";
+import { compactSelf } from "./self";
 import type { ToolCtx } from "./tools";
 
 /** Thrown by enqueue when previous_response_id doesn't resolve — surfacing it
@@ -419,6 +420,14 @@ export class Queue {
           this.wipeRunResearch(run.id);
         } else {
           this.maybeReflect(run.id); // background self-learning (never blocks waiters)
+          // A nearly full self-file is rewritten shorter, also in the background. Only for an
+          // agent that may write its own file, and only after a run that finished.
+          if (
+            this.deps.allowSelfWrite &&
+            !this.deps.safeMode &&
+            getRun(this.deps.db, run.id)?.status === "done"
+          )
+            void compactSelf(this.deps, { sessionId: run.session_id, runId: run.id });
         }
         this.pump();
       });
