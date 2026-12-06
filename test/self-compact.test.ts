@@ -134,13 +134,20 @@ describe("compactSelf", () => {
     expect(h.read()).toBe(before);
   });
 
-  test("a failed call leaves the file alone, and the same file is not tried twice", async () => {
+  test("a failed call leaves the file alone and is tried again; a refused answer is not", async () => {
     const before = fileOf(54);
-    const h = harness(before, () => ({ ok: false, error: "529", model: "m", status: 529 }));
-    expect(await h.run()).toBe(false);
-    expect(await h.run()).toBe(false);
-    expect(h.seen).toHaveLength(1);
-    expect(h.read()).toBe(before);
+    // The provider is down (or the machine was suspended under the call): nothing is learned
+    // about the file, so the next finished run may try again.
+    const down = harness(before, () => ({ ok: false, error: "529", model: "m", status: 529 }));
+    expect(await down.run()).toBe(false);
+    expect(await down.run()).toBe(false);
+    expect(down.seen).toHaveLength(2);
+    expect(down.read()).toBe(before);
+    // The model answered and the checks refused it: asking again would cost a call per run.
+    const stubborn = harness(fileOf(54), () => textResult("   "));
+    expect(await stubborn.run()).toBe(false);
+    expect(await stubborn.run()).toBe(false);
+    expect(stubborn.seen).toHaveLength(1);
   });
 
   test("no Learned section: nothing the engine may rewrite, so no call", async () => {
@@ -194,7 +201,7 @@ describe("after a run", () => {
     expect(mainCalls).toBe(1);
   });
 
-  test("an agent that may not write its own file is never rewritten", async () => {
+  test("the gate is the run's own grant: a profile without remember is never rewritten", async () => {
     const before = fileOf(54);
     const workspace = ws(before);
     let calls = 0;
@@ -204,12 +211,45 @@ describe("after a run", () => {
         return textResult("done");
       },
       new Map(),
-      { workspace, selfMaxBytes: CAP, allowSelfWrite: false },
+      { workspace, selfMaxBytes: CAP },
     );
     const queue = new Queue(deps);
-    await queue.wait(queue.enqueue({ input: "hello" }).id);
+    // The safe profile cannot call `remember`, and no flag grants it.
+    await queue.wait(queue.enqueue({ input: "hello", metadata: { profile: "safe" } }).id);
     await Bun.sleep(50);
     expect(calls).toBe(1);
     expect(readFileSync(join(workspace, "DELTA.md"), "utf8")).toBe(before);
+  });
+
+  test("a trusted lane with no self-write flag is rewritten, and is busy while it happens", async () => {
+    // The fleet case the first build missed: self-write comes from the profile, not the flag.
+    const before = fileOf(54);
+    const workspace = ws(before);
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    const deps = makeDeps(
+      async (req) => {
+        const sys = req.messages[0]?.content;
+        if (typeof sys === "string" && sys.includes("Learned notes")) {
+          await held;
+          return textResult(SHORT);
+        }
+        return textResult("done");
+      },
+      new Map(),
+      { workspace, selfMaxBytes: CAP }, // allowSelfWrite deliberately unset
+    );
+    const queue = new Queue(deps);
+    const done = await queue.wait(queue.enqueue({ input: "hello" }).id);
+    expect(done.status).toBe("done");
+    await Bun.sleep(20);
+    // No run is active, yet a host must not suspend: the rewrite's model call is in flight.
+    expect(queue.activity()).toMatchObject({ busy: true, running: 0, queued: 0 });
+    release();
+    for (let i = 0; i < 50 && queue.activity().busy; i++) await Bun.sleep(10);
+    expect(queue.activity().busy).toBe(false);
+    expect(readFileSync(join(workspace, "DELTA.md"), "utf8")).toContain(SHORT);
   });
 });

@@ -5,6 +5,7 @@
 // that were mid-flight when the process died, then drains the queue.
 
 import { readdirSync, rmSync } from "node:fs";
+import { getProfile, grantSelfWrite } from "./profiles";
 import { reflect } from "./reflect";
 import {
   type Deps,
@@ -335,7 +336,10 @@ export class Queue {
       if (ev?.ts) last_event_ms_ago = Math.max(0, Date.now() - ev.ts);
     }
     return {
-      busy: row.running + row.queued > 0,
+      // A self-file rewrite in flight counts: it is one call on the primary model that ends in
+      // a write to the agent's identity, and a host that suspends on `busy: false` would freeze
+      // it mid-call. Reflection stays uncounted, as documented above.
+      busy: row.running + row.queued > 0 || this.selfWork > 0,
       running: row.running,
       queued: row.queued,
       ...(last_event_ms_ago !== undefined ? { last_event_ms_ago } : {}),
@@ -420,14 +424,7 @@ export class Queue {
           this.wipeRunResearch(run.id);
         } else {
           this.maybeReflect(run.id); // background self-learning (never blocks waiters)
-          // A nearly full self-file is rewritten shorter, also in the background. Only for an
-          // agent that may write its own file, and only after a run that finished.
-          if (
-            this.deps.allowSelfWrite &&
-            !this.deps.safeMode &&
-            getRun(this.deps.db, run.id)?.status === "done"
-          )
-            void compactSelf(this.deps, { sessionId: run.session_id, runId: run.id });
+          this.maybeCompactSelf(run); // a nearly full self-file is rewritten shorter
         }
         this.pump();
       });
@@ -479,6 +476,31 @@ export class Queue {
     for (const name of entries) {
       if (name.startsWith(prefix)) rmSync(`${dir}/${name}`, { recursive: true, force: true });
     }
+  }
+
+  /** Self-file rewrites in flight (see `activity`). */
+  private selfWork = 0;
+
+  /** After a FINISHED run, let the agent shorten a nearly full DELTA.md. The gate is the grant
+   *  the run itself had: could it call `remember`? Asking the `DELTA_ALLOW_SELF_WRITE` flag
+   *  instead was wrong: a trusted-profile lane writes its self-file with no flag at all, and
+   *  that is exactly the lane whose file fills up (found on the 0.2.20 gate: it never fired). */
+  private maybeCompactSelf(run: RunRow): void {
+    if (this.deps.safeMode) return;
+    if (getRun(this.deps.db, run.id)?.status !== "done") return;
+    let requested: unknown;
+    try {
+      requested = (JSON.parse(run.request) as RunRequest).metadata?.profile;
+    } catch {}
+    const profile = grantSelfWrite(
+      getProfile(requested, this.deps.profile),
+      this.deps.allowSelfWrite ?? false,
+    );
+    if (profile.allowed !== "*" && !profile.allowed.includes("remember")) return;
+    this.selfWork++;
+    void compactSelf(this.deps, { sessionId: run.session_id, runId: run.id }).finally(() => {
+      this.selfWork--;
+    });
   }
 
   /** Fire the learning loop for a completed run, opt-in (metadata.reflect or the

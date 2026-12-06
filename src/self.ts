@@ -217,8 +217,10 @@ const closesSection = (line: string, level: number): boolean => {
 const COMPACT_AT = 0.9; // of the cap: the line the self.pressure warning already draws
 const COMPACT_TO = 0.6; // the target, so one rewrite buys many runs of room to learn
 const COMPACT_ACCEPT = 0.8; // an answer that leaves the file above this did not do the job
-/** Files a rewrite was already tried on, by content hash: a file the model cannot shrink must
- * not cost a call after every run. Process-local; a restart tries once more. */
+/** Files whose rewrite the model ANSWERED and the checks refused, by content hash: a file the
+ * model cannot shrink must not cost a call after every run. A call that failed outright (the
+ * provider was down, the machine was suspended under it) is not recorded, so the next finished
+ * run tries again. Process-local; a restart tries once more. */
 const compactTried = new Set<string>();
 
 /** A nearly full DELTA.md refuses every `remember`, and one pushed over the cap from outside is
@@ -253,8 +255,6 @@ export async function compactSelf(
     if (room < 200 || room >= size(part.notes)) return false;
     const key = String(Bun.hash(raw));
     if (compactTried.has(key)) return false;
-    if (compactTried.size > 100) compactTried.clear();
-    compactTried.add(key);
 
     const result = await deps.chat({
       messages: [
@@ -284,8 +284,11 @@ export async function compactSelf(
       // A deeper heading such as `### Mission` would pass the line above and still be read
       // back as identity. Whatever the notes say, the parsed identity must not move.
       JSON.stringify(parseCharterMarkdown(next)) !== JSON.stringify(parseCharterMarkdown(raw))
-    )
+    ) {
+      if (compactTried.size > 100) compactTried.clear();
+      compactTried.add(key);
       return false;
+    }
     if (!writeSelf(deps.db, ws, next, cap, raw).ok) return false;
     deps.events.emit("self.compacted", spine, { before: size(raw), bytes: size(next), cap });
     return true;
