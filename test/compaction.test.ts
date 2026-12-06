@@ -602,7 +602,9 @@ describe("pre-send gate + long-run durability (W2 integration)", () => {
     );
     expect(done.status).toBe("failed");
     expect(done.error).toContain("6/6 steps");
-    expect(done.steps).toBe(6);
+    // Six loop steps, then the one closing call a step-limit end makes (0.2.20). The limit fired
+    // at six, which is the property this test guards; the seventh call is the hand-back.
+    expect(done.steps).toBe(7);
   }, 20_000);
 
   test("provider-anchored projection compacts when the byte estimate alone would not (S7)", async () => {
