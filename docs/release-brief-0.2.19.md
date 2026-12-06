@@ -1,7 +1,8 @@
 # Release brief - Harness 0.2.19
 
-Status: **GATE PASSED 2026-12-06 on the source image (build cc5a78f). Tagged on that result.**
-The post-publish check on the released image is recorded at the end of this brief.
+Status: **PUBLISHED 2026-12-06 14:38 UTC as a container image and binaries (tag `v0.2.19`, build
+d3487e2). NOT yet on npm: the publish token was refused; see the last section.** Gate passed on
+the source image (build cc5a78f); post-publish check on the released image passed.
 
 ## What is in it
 
@@ -102,5 +103,25 @@ Soak on a lane with real users and the fleet roll are the operator's, after the 
 
 ## Post-publish check on the released image
 
-Pending at the time of the tag: the four test lanes moved to the published image, two
-hand-suspend wakes and two runs repeated. The result is appended here.
+**Pass, 2026-12-06 14:40 to 14:48 UTC.** The four test lanes were moved from the source image to
+`ghcr.io/carrara-labs/delta-harness:0.2.19` (index digest `sha256:1d28d969…4180`; the linux/amd64
+manifest under it is `sha256:82a4a965…15e6`). Each swap changed the image and nothing else:
+`/healthz` reports 0.2.19 and build `d3487e275ccda1f685f06651bde9ca8192f38bbc`, database
+`user_version` unchanged, self file and workspace files unchanged.
+
+- Two hand-suspend wakes on the chat lane: 0 of 2 hung. Runs started 4.4 and 5.2 s after
+  creation and finished in 10.9 and 13.2 s; longest app call 241 ms; no tool error.
+- One chat run on the awake lane (13.4 s) and one alignment run (124 s): both succeeded, no
+  tool error.
+- Telemetry arrival, worst per run: 0.9 to 2.0 s.
+
+The published image behaves as the source image did.
+
+## What was published, and what was not
+
+Release run 47661935850: verify, four binaries, the container and the GitHub release succeeded.
+**The npm job failed**: the registry refused the stored publish token (404 on the upload). Every
+version through 0.2.18 was published with that token; npm is removing direct publish for tokens
+of that kind in January 2027. The fix is npm trusted publishing, configured once on npmjs.com
+for this repository and `release.yml`; the workflow already meets its requirements, so the
+failed job can be re-run as it is. Until then npm serves 0.2.18.
