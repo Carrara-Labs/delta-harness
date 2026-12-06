@@ -19,6 +19,21 @@ All notable changes to this project are documented here. The format is based on
   the notice with the real step count ("Step 87 of 100"). It was shown on one call only. It sits
   last in the request, so nothing cached moves.
 
+### Fixed
+- **`spawn_subagent` works on a lane with a raised policy or self-file budget.** The child boots
+  on the parent's workspace and reads the same POLICY.md and DELTA.md, but was not given
+  `DELTA_POLICY_MAX_TOKENS` or `DELTA_SELF_MAX_TOKENS`, so it fell back to the defaults, its own
+  boot check refused the policy file, and every call returned "subagent exited 1". The child now
+  also receives `DELTA_MODEL_PRICES`, `DELTA_REASONING_EFFORT` and `DELTA_STEP_MAX_TOKENS`, so it
+  thinks and bills like its parent. The allowlist is otherwise unchanged; no credential was added.
+- **Reflection no longer stores transient faults as lessons.** The rules told it "the lesson is
+  the retry", and it obliged: after a run whose first tool calls timed out, it stored "this tool
+  times out on the first attempt, retry first", once per run, in new words each time. Transient
+  faults now have their own rule (store nothing), and the reflection is shown the notes already
+  stored so it does not restate one. Measured on a small model with a transcript of two timeouts
+  that worked on retry: 6 of 6 reflections stored the false lesson before, 0 of 10 after; a
+  control transcript with a real preference stored 8 of 8 both ways.
+
 ### Added
 - **A nearly full DELTA.md is rewritten shorter by the agent itself.** After a finished run, when
   the file is at 90% of its cap or over it, the agent's own model rewrites its Learned notes to

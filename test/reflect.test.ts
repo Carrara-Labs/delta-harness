@@ -495,3 +495,43 @@ describe("reflection fires from the queue after a done run", () => {
     expect((deps.db.query("SELECT COUNT(*) AS n FROM memory").get() as { n: number }).n).toBe(0);
   });
 });
+
+describe("reflection does not restate or store weather", () => {
+  test("the second reflection is shown what the first one stored", async () => {
+    const db = openDb(":memory:");
+    const run = seedDoneRun(db, transcript);
+    const seen: ChatRequest[] = [];
+    const chat = async (req: ChatRequest) => {
+      seen.push(req);
+      return ok({
+        role: "assistant",
+        content:
+          '{"kind":"preference","content":"Ledger rows for Q3 live in tab seven.","proposed_audience":"agent","confidence":0.8}',
+      });
+    };
+    const deps = { db, events: new Events(db), chat, tools: new Map(), agentId: "delta-1" };
+    await reflect(deps, run, { runId: "r" }, ctx);
+    await reflect(deps, run, { runId: "r" }, ctx);
+
+    const user = (i: number) => String(seen[i]?.messages[1]?.content);
+    expect(user(0)).not.toContain("Already-stored notes");
+    // DATA in the user message, never the system prompt: a stored note must not gain authority.
+    expect(user(1)).toContain("Already-stored notes");
+    expect(user(1)).toContain("Ledger rows for Q3 live in tab seven.");
+    expect(String(seen[1]?.messages[0]?.content)).not.toContain("tab seven");
+  });
+
+  test("the rules name transient faults, and no longer call the retry a lesson", async () => {
+    const db = openDb(":memory:");
+    const run = seedDoneRun(db, transcript);
+    let system = "";
+    const chat = async (req: ChatRequest) => {
+      system = String(req.messages[0]?.content);
+      return textResult('{"kind":"none"}');
+    };
+    await reflect({ db, events: new Events(db), chat, tools: new Map() }, run, { runId: "r" }, ctx);
+    expect(system).toContain("a timeout");
+    expect(system).toContain('Store neither the failure nor "retry first"');
+    expect(system).not.toContain("the lesson is the retry");
+  });
+});

@@ -83,3 +83,28 @@ describe("vault key isolation", () => {
     }
   });
 });
+
+describe("a child reads the parent's workspace, so it gets the parent's room for it", () => {
+  test("the prompt-size budgets and model settings pass through", () => {
+    const env = childEnv("subagent", {
+      PATH: "/bin",
+      MODEL_API_KEY: "k",
+      DELTA_POLICY_MAX_TOKENS: "2800",
+      DELTA_SELF_MAX_TOKENS: "4000",
+      DELTA_MODEL_PRICES: '{"m":{"in":3,"out":15}}',
+      DELTA_REASONING_EFFORT: "medium",
+      DELTA_STEP_MAX_TOKENS: "16000",
+      DELTA_COMPACT_AT_TOKENS: "200000",
+    });
+    expect(env).toMatchObject({
+      DELTA_POLICY_MAX_TOKENS: "2800",
+      DELTA_SELF_MAX_TOKENS: "4000",
+      DELTA_MODEL_PRICES: '{"m":{"in":3,"out":15}}',
+      DELTA_REASONING_EFFORT: "medium",
+      DELTA_STEP_MAX_TOKENS: "16000",
+    });
+    // Still an allowlist: a setting nobody listed stays out.
+    expect(env.DELTA_COMPACT_AT_TOKENS).toBeUndefined();
+    expect(childEnv("code", { DELTA_POLICY_MAX_TOKENS: "2800" })).toEqual({});
+  });
+});

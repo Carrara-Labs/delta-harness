@@ -224,6 +224,17 @@ const SUBAGENT_CONFIG_ENV = new Set([
   "DELTA_TOOL_TIMEOUT_MS",
   "DELTA_TOOL_RESULT_MAX_BYTES",
   "DELTA_TOOL_ARG_MAX_BYTES",
+  // The child boots on the SAME workspace, so it reads the same POLICY.md and DELTA.md and must
+  // be given the same room for them. Without the first, a lane whose policy needs a raised
+  // budget could never start a child: the child fell back to the default, its own boot check
+  // refused the file, and every spawn_subagent returned "exited 1" (13 of 13 on one fleet).
+  "DELTA_POLICY_MAX_TOKENS",
+  "DELTA_SELF_MAX_TOKENS",
+  // And the same model settings, or the child thinks and bills differently from its parent:
+  // its spend is charged back to the parent's budget at these prices.
+  "DELTA_MODEL_PRICES",
+  "DELTA_REASONING_EFFORT",
+  "DELTA_STEP_MAX_TOKENS",
 ]);
 
 /** Build a default-deny environment for a model-directed child process. */
