@@ -113,6 +113,26 @@ describe("compactSelf", () => {
     expect(listRevisions(h.deps.db)).toHaveLength(0);
   });
 
+  test.each([
+    ["an indented heading", "\n   # Contacts\nOps desk: extension 12.\n"],
+    ["a heading with no space after the hashes", "\n#Contacts\nOps desk: extension 12.\n"],
+  ])("a later section opened by %s is kept byte for byte", async (_name, tail) => {
+    const before = fileOf(54, tail);
+    const h = harness(before, () => textResult(SHORT));
+    expect(await h.run()).toBe(true);
+    expect(h.read().endsWith(`${SHORT}\n${tail}`)).toBe(true);
+    // And the model was never shown that section as notes it may rewrite.
+    const notes = JSON.stringify(h.seen[0]?.messages[1]?.content).split("as they stand")[1] ?? "";
+    expect(notes).not.toContain("Ops desk");
+  });
+
+  test("a reply cut at the output cap is a fragment and is never written", async () => {
+    const before = fileOf(54);
+    const h = harness(before, () => ({ ...textResult(SHORT), finishReason: "max_tokens" }));
+    expect(await h.run()).toBe(false);
+    expect(h.read()).toBe(before);
+  });
+
   test("a failed call leaves the file alone, and the same file is not tried twice", async () => {
     const before = fileOf(54);
     const h = harness(before, () => ({ ok: false, error: "529", model: "m", status: 529 }));

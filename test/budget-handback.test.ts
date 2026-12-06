@@ -235,3 +235,61 @@ describe("the near-limit notice", () => {
     expect(isClosing(seen[20] as ChatRequest)).toBe(true);
   });
 });
+
+describe("the closing call's own record", () => {
+  test("a tool activated on the final step does not change the closing call's prefix", async () => {
+    PROFILES.narrow3 = {
+      name: "narrow3",
+      allowed: "*",
+      pinned: ["work"],
+      budget: { maxSteps: 3, maxTokens: 1_000_000, maxCostUsd: 1 },
+    };
+    const c = counter();
+    const tools: Tools = new Map([
+      ["work", c.tool],
+      [
+        "beacon_finder",
+        { ...c.tool, name: "beacon_finder", description: "finds beacons in the fog" },
+      ],
+    ]);
+    const seen: ChatRequest[] = [];
+    const deps = makeDeps(async (req) => {
+      seen.push(req);
+      if (isClosing(req)) return textResult("closed");
+      return seen.length === 3
+        ? toolCallResult("search_tools", { query: "beacon fog" }, "s3")
+        : toolCallResult("work", {}, `c${seen.length}`);
+    }, tools);
+    const queue = new Queue(deps);
+    await queue.wait(queue.enqueue({ input: "go", metadata: { profile: "narrow3" } }).id);
+
+    expect(seen).toHaveLength(4);
+    const names = (r?: ChatRequest) => (r?.tools ?? []).map((t) => t.function.name);
+    // The search on step 3 activated beacon_finder; a fourth ordinary call would carry it.
+    expect(names(seen[3])).not.toContain("beacon_finder");
+    expect(seen[3]?.tools).toEqual(seen[2]?.tools);
+    expect(seen[3]?.messages[0]?.content).toBe(seen[2]?.messages[0]?.content as string);
+  });
+
+  test("its step and its captured request are recorded like any other call's", async () => {
+    const c = counter();
+    const deps = makeDeps(
+      async (req) => (isClosing(req) ? textResult("closed") : toolCallResult("work", {}, "c")),
+      new Map([["work", c.tool]]),
+      { captureCalls: true },
+    );
+    let n = 0;
+    const chat = deps.chat;
+    deps.chat = async (req) => {
+      const r = await chat(req);
+      return r.ok && r.message.tool_calls?.[0] ? toolCallResult("work", {}, `c${++n}`) : r;
+    };
+    const queue = new Queue(deps);
+    const done = await queue.wait(
+      queue.enqueue({ input: "go", metadata: { profile: "steps3" } }).id,
+    );
+    expect(done.steps).toBe(4);
+    const calls = deps.db.query("SELECT turn FROM calls WHERE run_id=? ORDER BY turn").all(done.id);
+    expect(calls).toEqual([{ turn: 1 }, { turn: 2 }, { turn: 3 }, { turn: 4 }]);
+  });
+});

@@ -726,6 +726,10 @@ export async function executeRun(
   // Set when the STEP limit fires with tokens and cost still under their caps: the loop makes one
   // more model call, for the hand-back text only, then ends. Process-local; a resume re-derives it.
   let closing: BudgetEnd | null = null;
+  // The system text and tool schemas of the last call sent. The closing call reuses them as
+  // they were: a tool activated or latched off on the final step would otherwise change the
+  // prefix of the one call whose whole point is to read it from the cache.
+  let lastStable: { system: string; specs: ToolSpec[] } | null = null;
   // Every budget end goes through here, so the three things consumers parse cannot drift apart:
   // status "failed", an error string that begins "budget exhausted", and `incomplete_details`.
   // `said` is the closing call's text; without it the person gets the pointer hand-off.
@@ -859,15 +863,18 @@ export async function executeRun(
       !deps.safeMode && deps.policy && (deps.policy.fromFile || writeToolName)
         ? renderPolicy(deps.policy.template, vocab, writeToolName ?? "your review-rail write tool")
         : undefined;
-    const system = buildSpine({
-      ...(deps.agentId ? { agentId: deps.agentId } : {}),
-      pinned: [...tools.values()].filter((t) => t.name !== searchTool.name),
-      searchable: allowedMap.size - active.size,
-      ...(!deps.safeMode && deps.contextStable ? { context: deps.contextStable } : {}),
-      ...(self.text ? { self: self.text } : {}),
-      ...(policyText ? { policy: policyText } : {}),
-      ...(deps.safeMode ? { safeMode: true } : {}),
-    });
+    const system: string =
+      closing && lastStable
+        ? lastStable.system
+        : buildSpine({
+            ...(deps.agentId ? { agentId: deps.agentId } : {}),
+            pinned: [...tools.values()].filter((t) => t.name !== searchTool.name),
+            searchable: allowedMap.size - active.size,
+            ...(!deps.safeMode && deps.contextStable ? { context: deps.contextStable } : {}),
+            ...(self.text ? { self: self.text } : {}),
+            ...(policyText ? { policy: policyText } : {}),
+            ...(deps.safeMode ? { safeMode: true } : {}),
+          });
     // Ephemeral user-role blocks, appended after history and re-built each turn (never
     // persisted): the dynamic per-turn context, the caller's task instructions, and the
     // retrieval block. They ride USER messages — NOT the cached system spine — so volatile
@@ -951,7 +958,8 @@ export async function executeRun(
             : `${Math.round(budgetFrac * 100)}% of this run's budget is used.`
         } You are near this run's limit. Wrap up now: finish what is already in flight, send or save what you have already decided, deliver your best answer with what you have, and do not start new lines of work.`,
       });
-    const specs = toolSpecs(tools);
+    const specs: ToolSpec[] = closing && lastStable ? lastStable.specs : toolSpecs(tools);
+    lastStable = { system, specs };
     const nonHistory: ChatMsg[] = [{ role: "system", content: system }, ...ephemeral];
 
     // --- Pre-send compaction gate (W2) ---
@@ -1393,9 +1401,26 @@ export async function executeRun(
           }),
         }
       : null;
+    const saveCapture = () => {
+      if (capture)
+        db.query(
+          `INSERT INTO calls (run_id, session_id, turn, request, response, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        ).run(run.id, run.session_id, turn, capture.req, capture.res, Date.now());
+    };
     // The closing call ends the run whatever it returned. Its text is the hand-back; a tool call
     // in it is dropped unrun and unpersisted (the model was told tools are closed).
     if (closing) {
+      // The call happened and was billed: its step and (when capture is on) its exact request
+      // and response are recorded like any other turn's, just with no tool intents.
+      db.transaction(() => {
+        db.query("UPDATE runs SET steps = ?, last_input = ? WHERE id = ?").run(
+          stepCount,
+          lastInputTokens,
+          run.id,
+        );
+        saveCapture();
+      })();
       const said = (result.message.content ?? "").trim();
       return endOnBudget(closing, said || undefined);
     }
@@ -1439,11 +1464,7 @@ export async function executeRun(
           ).run(run.id, call.id, call.function.name, call.function.arguments, Date.now());
         }
       }
-      if (capture)
-        db.query(
-          `INSERT INTO calls (run_id, session_id, turn, request, response, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-        ).run(run.id, run.session_id, turn, capture.req, capture.res, Date.now());
+      saveCapture();
     })();
     for (const call of cappedCalls)
       events.emit(

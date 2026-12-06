@@ -14,7 +14,7 @@ import type { Database } from "bun:sqlite";
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { type Events, emitUtilityCall, type Spine } from "./events";
-import type { ChatRequest, ModelResult } from "./provider";
+import { type ChatRequest, type ModelResult, outputCapped } from "./provider";
 import { elide } from "./tools";
 
 export type Charter = { persona?: string; mission?: string; success?: string };
@@ -191,11 +191,11 @@ function splitLearned(
   raw: string,
 ): { head: string; notes: string; tail: string; level: number } | null {
   const lines = raw.split("\n");
-  const at = lines.findIndex((l) => /^#{1,4}\s*learned\b/i.test(l));
+  const at = lines.findIndex((l) => /^ {0,3}#{1,4}\s*learned\b/i.test(l));
   if (at < 0) return null;
-  const level = (lines[at] as string).match(/^#+/)?.[0].length ?? 1;
+  const level = headingLevel(lines[at] as string);
   const rest = lines.slice(at + 1);
-  const end = rest.findIndex((l) => new RegExp(`^#{1,${level}}\\s`).test(l));
+  const end = rest.findIndex((l) => closesSection(l, level));
   return {
     head: `${lines.slice(0, at + 1).join("\n")}\n`,
     notes: (end < 0 ? rest : rest.slice(0, end)).join("\n"),
@@ -203,6 +203,16 @@ function splitLearned(
     level,
   };
 }
+
+/** A heading's level, in every form the file's readers accept: up to three leading spaces
+ * (Markdown) and no space required after the hashes (`parseCharterMarkdown` takes `#Mission`).
+ * 0 = not a heading. Erring toward "heading" is the safe side here: it can only shrink what
+ * the rewrite may touch. */
+const headingLevel = (line: string): number => /^ {0,3}(#+)/.exec(line)?.[1]?.length ?? 0;
+const closesSection = (line: string, level: number): boolean => {
+  const l = headingLevel(line);
+  return l > 0 && l <= level;
+};
 
 const COMPACT_AT = 0.9; // of the cap: the line the self.pressure warning already draws
 const COMPACT_TO = 0.6; // the target, so one rewrite buys many runs of room to learn
@@ -261,14 +271,16 @@ export async function compactSelf(
       maxTokens: Math.ceil(room / 2) + 256,
     });
     emitUtilityCall(deps.events, spine, "self_compact", result);
-    if (!result.ok) return false;
+    // A reply cut at the output cap is a fragment: writing it would drop every lesson the
+    // model had not reached yet.
+    if (!result.ok || outputCapped(result.finishReason)) return false;
     const notes = (result.message.content ?? "").trim();
     const next = `${part.head}${notes}\n${part.tail ? `\n${part.tail}` : ""}`;
     if (
       !notes ||
       size(next) > cap * COMPACT_ACCEPT ||
       looksLikeSpineEcho(notes) ||
-      notes.split("\n").some((l) => new RegExp(`^#{1,${part.level}}\\s`).test(l))
+      notes.split("\n").some((l) => closesSection(l, part.level))
     )
       return false;
     if (!writeSelf(deps.db, ws, next, cap, raw).ok) return false;
