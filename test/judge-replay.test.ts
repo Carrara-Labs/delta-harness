@@ -19,6 +19,7 @@ const POLICY = JSON.stringify({
       when: { arg: "endpoint", matches: ["/people"] },
       rows: "output.data",
       row_fields: ["headline", "location"],
+      redact_names: ["name"],
       ask: { from: "run.input", after: 'Q: """', until: '"""' },
       questions: { fits: { instructions: "Does `row` fit `ask`?" } },
       threshold: { fits: 0.5 },
@@ -60,7 +61,11 @@ const page = {
   result: {
     output: {
       data: [
-        { name: "A. Example", headline: "Account executive", location: "Paris" },
+        {
+          name: "Ada Lovelace-King",
+          headline: "Ada Lovelace-King | Account executive",
+          location: "Paris",
+        },
         { name: "B. Example", headline: "Chef", location: "Lyon" },
         { name: "C. Example", headline: "Sales manager", location: "Paris" },
       ],
@@ -81,6 +86,9 @@ describe("judge replay", () => {
     // What left for the classifier: the allowed fields only, and no contact detail from the ask.
     const out = JSON.stringify(sent);
     expect(out).not.toContain("Example"); // names are not in row_fields
+    // And a name written inside an allowed field is removed by the row's own name tokens.
+    expect(out).not.toMatch(/Ada|Lovelace|King/);
+    expect(out).toContain("[name] | Account executive");
     expect(out).not.toContain("a.b@example.com");
     expect(out).toContain("[email]");
   });
