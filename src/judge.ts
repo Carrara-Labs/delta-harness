@@ -30,7 +30,32 @@ import {
   runChecks,
 } from "./judge-checks";
 import type { JudgeBatch, JudgeProvider, JudgeResult } from "./judge-providers";
-import { scrubText } from "./scrub";
+import { scrubText as scrubSecrets } from "./scrub";
+
+/** Personal identifiers a classifier has no use for. Secrets are scrubbed by shape already;
+ * this adds the three kinds of contact detail that have a shape too. A person's NAME has none
+ * and is not caught here: keep it out of `row_fields`, and treat an ask that names someone as
+ * leaving the box with that name. Deliberately narrow: an `https://` link, a linkedin.com path
+ * and an email address are unmistakable, while a bare `node.js/react` in a skills list is not a
+ * link and must reach the classifier as written. */
+const IDENTIFIERS: [RegExp, string][] = [
+  [/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b/g, "[email]"],
+  [/\bhttps?:\/\/[^\s"'<>)\]]+/gi, "[link]"],
+  [/\b(?:[a-z0-9-]+\.)*linkedin\.com\/[^\s"'<>)\]]+/gi, "[link]"],
+];
+export function scrubIdentifiers(s: string): string {
+  let out = s;
+  for (const [re, as] of IDENTIFIERS) out = out.replace(re, as);
+  return out;
+}
+/** Phone numbers, in the ask only: nine to fifteen digits with the usual separators. Not applied
+ * to row fields, where the same shape is a date range (`2019-01 - 2024-03`) the judge needs. */
+export const scrubPhones = (s: string): string =>
+  s.replace(/(?<![\w.])[+(]?\d(?:[\s().-]*\d){8,14}(?![\w.])/g, "[phone]");
+
+/** Every string the judge sends out: secrets by shape, then contact details by shape. */
+const scrubText = (s: string): string => scrubIdentifiers(scrubSecrets(s));
+
 import type { ToolDef } from "./tools";
 
 export type JudgeQuestion = {
@@ -1423,7 +1448,7 @@ export function buildRequest(
           : {}),
       };
   return {
-    ask: scrubText(ask),
+    ask: scrubPhones(scrubText(ask)),
     rows: rows.map((r) => projectRow(r, policy.row_fields, policy.derive, now)),
     questions,
   };
