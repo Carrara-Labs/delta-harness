@@ -150,6 +150,49 @@ describe("compactSelf", () => {
     expect(stubborn.seen).toHaveLength(1);
   });
 
+  test("an answer that is only too long is told by how much, once, and the second is written", async () => {
+    const before = fileOf(54);
+    const long = Array.from({ length: 48 }, (_, i) => lesson(i)).join("\n");
+    const h = harness(before, (req) => textResult(req.messages.length > 2 ? SHORT : long));
+    expect(await h.run()).toBe(true);
+    expect(h.seen).toHaveLength(2);
+    const retry = String(h.seen[1]?.messages.at(-1)?.content);
+    expect(retry).toContain(`That is ${Buffer.byteLength(long)} bytes`);
+    expect(retry).toContain("Drop whole lessons");
+    expect(h.read()).toContain(SHORT);
+    // The model is told what it has and what it may keep, as numbers.
+    expect(String(h.seen[0]?.messages[1]?.content)).toMatch(
+      /The notes are \d+ bytes\. They must come down to at most \d+ bytes/,
+    );
+    // And it is not handed an output cap that its own thinking could exhaust.
+    expect(h.seen[0]?.maxTokens).toBeUndefined();
+  });
+
+  test("a refusal is visible: an event with the reason and the sizes", async () => {
+    const before = fileOf(54);
+    const long = Array.from({ length: 48 }, (_, i) => lesson(i)).join("\n");
+    const h = harness(before, () => textResult(long));
+    expect(await h.run()).toBe(false);
+    expect(h.seen).toHaveLength(2); // the first try and the one retry, no more
+    const ev = h.deps.db
+      .query("SELECT data FROM events WHERE type='self.compact_refused'")
+      .all() as {
+      data: string;
+    }[];
+    expect(ev).toHaveLength(1);
+    expect(JSON.parse(ev[0]?.data ?? "{}")).toMatchObject({
+      reason: "too_long",
+      before: Buffer.byteLength(before),
+      cap: CAP,
+    });
+    const cut = harness(fileOf(54), () => ({ ...textResult(SHORT), finishReason: "max_tokens" }));
+    expect(await cut.run()).toBe(false);
+    const ev2 = cut.deps.db
+      .query("SELECT data FROM events WHERE type='self.compact_refused'")
+      .all() as { data: string }[];
+    expect(JSON.parse(ev2[0]?.data ?? "{}").reason).toBe("cut_off");
+  });
+
   test("no Learned section: nothing the engine may rewrite, so no call", async () => {
     const before = `${SEED}\n${"x".repeat(CAP)}`;
     const h = harness(before, () => textResult(SHORT));

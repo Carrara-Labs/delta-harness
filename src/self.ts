@@ -14,7 +14,7 @@ import type { Database } from "bun:sqlite";
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { type Events, emitUtilityCall, type Spine } from "./events";
-import { type ChatRequest, type ModelResult, outputCapped } from "./provider";
+import { type ChatMsg, type ChatRequest, type ModelResult, outputCapped } from "./provider";
 import { elide } from "./tools";
 
 export type Charter = { persona?: string; mission?: string; success?: string };
@@ -256,37 +256,69 @@ export async function compactSelf(
     const key = String(Bun.hash(raw));
     if (compactTried.has(key)) return false;
 
-    const result = await deps.chat({
-      messages: [
-        {
-          role: "system",
-          content:
-            "You are rewriting the Learned notes in your own DELTA.md, the file that rides in every prompt you get. It is nearly full, so you cannot learn anything new until the notes are shorter.",
-        },
+    const have = size(part.notes);
+    const ask: ChatMsg[] = [
+      {
+        role: "system",
+        content:
+          "You are rewriting the Learned notes in your own DELTA.md, the file that rides in every prompt you get. It is nearly full, so you cannot learn anything new until the notes are shorter.",
+      },
+      {
+        role: "user",
+        content: `Your identity, for reference only (do not repeat it):\n\n${part.head}\nYour Learned notes as they stand:\n\n${part.notes}\n\n---\nThe notes are ${have} bytes. They must come down to at most ${room} bytes, about ${Math.round((room / have) * 100)}% of what they are now. That is a hard limit, not a goal.\nFirst merge duplicates and drop what is stale, was a one-off, or is already said by another line or by your identity. If that is not enough, and it may not be, choose: keep whole the lessons you would most regret losing, and drop the others entirely. A dropped lesson costs less than every lesson blurred. Stay close to the original wording of what you keep: do not invent, generalise or soften.\nReply with the new notes only, in the same format, with no heading and no preamble.`,
+      },
+    ];
+    // Why the answer cannot be written, or null. Two tries: a model cannot count bytes, so when
+    // the first answer is only too long it is told by how much, once, as `remember` does.
+    let why: "too_long" | "cut_off" | "empty" | "shape" | null = null;
+    let next = "";
+    for (let attempt = 0; attempt < 2; attempt++) {
+      // No output cap of its own: on a model that thinks, a cap sized to the answer is spent on
+      // the thinking and the notes come back cut (seen live: 1,447 of 1,447 tokens used, 300
+      // bytes of notes). The answer is judged by its size below, not bounded here.
+      const result = await deps.chat({ messages: ask });
+      emitUtilityCall(deps.events, spine, "self_compact", result);
+      // Nothing is learned about the file from a call that failed: the next run tries again.
+      if (!result.ok) return false;
+      const notes = (result.message.content ?? "").trim();
+      next = `${part.head}${notes}\n${part.tail ? `\n${part.tail}` : ""}`;
+      why = outputCapped(result.finishReason)
+        ? "cut_off" // a fragment: writing it would drop every lesson the model had not reached
+        : !notes
+          ? "empty"
+          : looksLikeSpineEcho(notes) ||
+              notes.split("\n").some((l) => closesSection(l, part.level)) ||
+              // A deeper heading such as `### Mission` would pass the line above and still be
+              // read back as identity. Whatever the notes say, the parsed identity must not move.
+              JSON.stringify(parseCharterMarkdown(next)) !==
+                JSON.stringify(parseCharterMarkdown(raw))
+            ? "shape"
+            : size(next) > cap * COMPACT_ACCEPT
+              ? "too_long"
+              : null;
+      if (why !== "too_long") break;
+      ask.push(
+        { role: "assistant", content: notes },
         {
           role: "user",
-          content: `Your identity, for reference only (do not repeat it):\n\n${part.head}\nYour Learned notes as they stand:\n\n${part.notes}\n\n---\nRewrite the notes in at most ${room} bytes. Keep every lesson that would still change what you do. Merge duplicates and near-duplicates into one line. Drop what is stale, was a one-off, or is already said by another line or by your identity. Stay close to the original wording of what you keep: do not invent, generalise or soften. Reply with the new notes only, in the same format, with no heading and no preamble.`,
+          content: `That is ${size(notes)} bytes; the limit is ${room}. Drop whole lessons until it fits, keeping the ones you would most regret losing. Reply with the notes only.`,
         },
-      ],
-      maxTokens: Math.ceil(room / 2) + 256,
-    });
-    emitUtilityCall(deps.events, spine, "self_compact", result);
-    // A reply cut at the output cap is a fragment: writing it would drop every lesson the
-    // model had not reached yet.
-    if (!result.ok || outputCapped(result.finishReason)) return false;
-    const notes = (result.message.content ?? "").trim();
-    const next = `${part.head}${notes}\n${part.tail ? `\n${part.tail}` : ""}`;
-    if (
-      !notes ||
-      size(next) > cap * COMPACT_ACCEPT ||
-      looksLikeSpineEcho(notes) ||
-      notes.split("\n").some((l) => closesSection(l, part.level)) ||
-      // A deeper heading such as `### Mission` would pass the line above and still be read
-      // back as identity. Whatever the notes say, the parsed identity must not move.
-      JSON.stringify(parseCharterMarkdown(next)) !== JSON.stringify(parseCharterMarkdown(raw))
-    ) {
+      );
+    }
+    if (why) {
+      // Refused, and said so: an operator must be able to tell "did not fire" from "fired and
+      // was refused", and a file this full refuses every later `remember`.
       if (compactTried.size > 100) compactTried.clear();
       compactTried.add(key);
+      deps.events.emit("self.compact_refused", spine, {
+        reason: why,
+        before: size(raw),
+        bytes: size(next),
+        cap,
+      });
+      console.error(
+        `[self] DELTA.md rewrite refused (${why}): the notes came back at ${size(next)}B for the whole file against ${Math.floor(cap * COMPACT_ACCEPT)}B accepted; the file stays at ${size(raw)}B of ${cap}B and will refuse new lessons — raise DELTA_SELF_MAX_TOKENS or slim the file`,
+      );
       return false;
     }
     if (!writeSelf(deps.db, ws, next, cap, raw).ok) return false;

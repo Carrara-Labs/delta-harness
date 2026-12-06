@@ -50,10 +50,14 @@ image back.
   first `Learned` heading can change; the identity above it and any section after it are kept
   byte for byte. The old file is kept as a revision, a `remember` that lands meanwhile wins, and
   an answer that is empty, not short enough or shaped like a section is dropped. It runs in the
-  background, only when `DELTA_ALLOW_SELF_WRITE=1`, and is skipped when the file has no Learned
-  section or the operator's own text leaves no room. Events: a `model.call` with purpose
-  `self_compact`, then `self.compacted` with the sizes. Caveat: one model call outside any run's
-  budget, once per fill of the file.
+  background, for any agent whose runs may call `remember` (a trusted profile, or
+  `DELTA_ALLOW_SELF_WRITE=1`), and is skipped when the file has no Learned section or the
+  operator's own text leaves no room. The model is given the current size and a hard limit; an
+  answer that is only too long gets one retry with the overage. While the call is in flight
+  `/v1/busy` reports busy, so a host that rests the machine on idle does not freeze it. Events: a
+  `model.call` with purpose `self_compact`, then `self.compacted` with the sizes, or
+  `self.compact_refused` with the reason and a `[self]` log line when the answer could not be
+  written. Caveat: one or two model calls outside any run's budget, once per fill of the file.
 - **`incomplete_details` on the result of a budget end**: `{ reason: "max_steps" | "max_tokens" |
   "max_cost", steps, max_steps }`. The run status (`failed`), the error string (`budget
   exhausted: ...`) and the `budget` error event are unchanged, so nothing that parses them breaks.
