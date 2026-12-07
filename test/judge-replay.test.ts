@@ -123,6 +123,24 @@ describe("judge replay", () => {
     expect(lines[0]).not.toContain("slow down"); // counts only, never the endpoint's text
   });
 
+  test("a result line of exactly 4,096 characters keeps its newline (console.log on Bun 1.3.13 drops it)", () => {
+    // In a child, so the bytes are read off a real pipe the way a reader takes them.
+    const cli = join(import.meta.dir, "..", "src", "cli.ts");
+    const code = `import { stdoutLine } from ${JSON.stringify(cli)};
+      for (const n of [4095, 4096, 4097, 8192]) {
+        stdoutLine(JSON.stringify({ n, pad: "x".repeat(n - JSON.stringify({ n, pad: "" }).length) }));
+        stdoutLine(JSON.stringify({ after: n }));
+      }`;
+    const r = Bun.spawnSync(["bun", "-e", code]);
+    expect(r.exitCode).toBe(0);
+    const lines = r.stdout.toString().split("\n").filter(Boolean);
+    expect(lines).toHaveLength(8);
+    expect(lines.map((l) => l.length).filter((_, i) => i % 2 === 0)).toEqual([
+      4095, 4096, 4097, 8192,
+    ]);
+    for (const l of lines) expect(() => JSON.parse(l)).not.toThrow();
+  });
+
   test("without a lane it says what is missing", async () => {
     expect(await cliJudgeReplay(["x.json"], undefined, () => {})).toBe(1);
   });

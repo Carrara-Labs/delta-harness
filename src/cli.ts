@@ -7,7 +7,7 @@
 //   delta send "…"   — a pure HTTP client over the seam: POST /v1/tasks, then tail
 //                      /v1/dev/stream as JSONL (what a coding agent parses directly).
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, writeSync } from "node:fs";
 import { resolve } from "node:path";
 import { applyBundle } from "./bundle";
 import type { Config } from "./config";
@@ -590,10 +590,18 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
  * `{tool, args?, input, prior_inputs?, result}`. For each: the scores by row index, and the rows
  * a `filter` at the policy's `reject` cut would have removed. This calls the classifier for real,
  * so it needs what the lane needs (a key and `DELTA_JUDGE_EGRESS=1`, or a chat provider). */
+/** One line on stdout, written whole and synchronously. Not `console.log`: on Bun 1.3.13 it
+ * drops the newline after a line of exactly 4,096 characters, which glues two results together
+ * (seen once in about 3,400 replay lines, then reproduced). Not `process.stdout.write`: it is
+ * cut short when the process exits while a slow reader still has the pipe full. */
+export function stdoutLine(line: string): void {
+  writeSync(1, `${line}\n`);
+}
+
 export async function cliJudgeReplay(
   argv: string[],
   lane: import("./judge").JudgeLane | undefined,
-  out: (line: string) => void = console.log,
+  out: (line: string) => void = stdoutLine,
 ): Promise<number> {
   const { policyApplies } = await import("./judge");
   if (!argv.length || argv.includes("--help")) {
