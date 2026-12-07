@@ -32,6 +32,7 @@ import {
 import {
   CHAT_JUDGE_SYSTEM,
   chatProvider,
+  errorCodeOf,
   type JudgeResult,
   noulOf,
   parseScores,
@@ -588,6 +589,29 @@ describe("the typesafe provider", () => {
     expect(body.questions.a).toEqual({ type: "noul", instructions: "?" });
   });
 
+  test("a refusal carries the endpoint's error code when it is a plain identifier, and nothing else of the body", async () => {
+    const refuse = (body: string) =>
+      typesafeProvider({
+        ...cfg,
+        fetch: (async () => new Response(body, { status: 400 })) as never,
+      }).client(batch);
+    const coded = await refuse(JSON.stringify({ error: { code: "invalid_state", message: "x" } }));
+    expect(coded).toMatchObject({
+      ok: false,
+      class: "request",
+      status: 400,
+      code: "invalid_state",
+    });
+    const flat = await refuse(JSON.stringify({ error: "state_too_large" }));
+    expect(flat).toMatchObject({ ok: false, code: "state_too_large" });
+    // prose is not a code: it could be an echo of a row
+    const prose = await refuse(JSON.stringify({ error: { message: "row 3 says Ada is great" } }));
+    expect(prose.ok).toBe(false);
+    if (!prose.ok) expect(prose.code).toBeUndefined();
+    expect(errorCodeOf("not json")).toBeUndefined();
+    expect(errorCodeOf(JSON.stringify({ error: "two words" }))).toBeUndefined();
+  });
+
   test("an echoing or hostile endpoint cannot land the key, a fake model id, or a poisoned usage figure", async () => {
     resetSecretRegistry();
     registerSecretValue("DELTA_JUDGE_KEY", "KEY-XYZ");
@@ -980,6 +1004,77 @@ describe("JudgeLane.judge (shadow)", () => {
       () => {},
     );
     expect(calls.length).toBe(n + 1);
+  });
+
+  test("a refused request (4xx about the batch) abstains its rows and never pauses the lane", async () => {
+    let n = 0;
+    const seen: Record<string, unknown>[] = [];
+    const policy = policy1();
+    const lane = new JudgeLane({
+      policies: [policy],
+      provider: fakeProvider(
+        async () => {
+          n++;
+          return {
+            ok: false,
+            error: "bad",
+            class: "request",
+            status: 400,
+            code: "invalid_state",
+            latencyMs: 1,
+          };
+        },
+        0.042,
+        "m",
+      ),
+    });
+    // 20 rows at batch 2 = 10 requests, every one refused: all ten are still sent
+    const d = await lane.judge(
+      policy,
+      { result: result(rowsN(20)), runInput: "QUESTION: x", callId: "c" },
+      (a) => seen.push(a),
+    );
+    expect(n).toBe(10);
+    expect(d.rows_abstained).toBe(20);
+    expect(d.skipped).toBeUndefined();
+    // the event carries the endpoint's code and the request size, so the cause is visible
+    expect(seen[0]).toMatchObject({ "error.class": "request", http_status: 400 });
+    expect(seen[0]?.["error.code"]).toBe("invalid_state");
+    expect(seen[0]?.request_chars).toBeGreaterThan(0);
+    const again = await lane.judge(
+      policy,
+      { result: result(rowsN(1)), runInput: "QUESTION: x", callId: "c" },
+      () => {},
+    );
+    expect(again.skipped).toBeUndefined(); // no cooldown
+    expect(n).toBe(11);
+  });
+
+  test("no string leaves with half a character: a clip never splits a pair, a lone surrogate is replaced", async () => {
+    const { client, calls } = fakeClient(() => 0.9);
+    const policy = policy1();
+    const lane = new JudgeLane({ policies: [policy], provider: fakeProvider(client, 0.042, "m") });
+    const face = "\u{1F600}";
+    const rows = [
+      { headline: `${"a".repeat(999)}${face}tail` }, // the 1,000-unit clip lands inside the pair
+      { headline: "lone \ud83d high" }, // already broken on arrival
+    ];
+    await lane.judge(
+      policy,
+      { result: result(rows), runInput: `QUESTION: ${"q".repeat(1999)}${face}`, callId: "c" },
+      () => {},
+    );
+    const strings: string[] = [];
+    const walk = (v: unknown): void => {
+      if (typeof v === "string") strings.push(v);
+      else if (v && typeof v === "object") for (const x of Object.values(v)) walk(x);
+    };
+    walk(calls);
+    expect(strings.length).toBeGreaterThan(2);
+    for (const s of strings) expect(s.isWellFormed()).toBe(true);
+    const sent = JSON.stringify(calls);
+    expect(sent).toContain(`${"a".repeat(999)}…`); // the pair is dropped whole, not halved
+    expect(sent).toContain("lone \ufffd high");
   });
 
   test("max_rows caps what is judged and counts the rest; the deadline abstains rows with a request still outstanding", async () => {

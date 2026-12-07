@@ -620,8 +620,9 @@ export async function cliJudgeReplay(
         out(JSON.stringify({ fixture: path, skipped: "no policy for this tool and these args" }));
         continue;
       }
-      // Why requests failed, by class and HTTP status: a replay has no telemetry to carry it,
-      // and "the lane paused" without a cause cannot be acted on. Counts only, no message text.
+      // Why requests failed, by class, HTTP status and the endpoint's error code: a replay has
+      // no telemetry to carry it, and "the lane paused" without a cause cannot be acted on.
+      // Counts only, no message text.
       const failures: Record<string, number> = {};
       const d = await lane.judge(
         policy,
@@ -634,7 +635,9 @@ export async function cliJudgeReplay(
         },
         (a) => {
           if (a.status !== "error") return;
-          const key = `${String(a["error.class"])}${a.http_status ? `:${String(a.http_status)}` : ""}`;
+          const key = [a["error.class"], a.http_status, a["error.code"]]
+            .filter((x) => x !== undefined)
+            .join(":");
           failures[key] = (failures[key] ?? 0) + 1;
         },
       );
