@@ -102,6 +102,26 @@ describe("judge replay", () => {
     expect(sent).toHaveLength(0);
   });
 
+  test("a failed request is counted by class and status; its rows abstain and nothing else is said", async () => {
+    const failing: JudgeClient = async () => ({
+      ok: false,
+      error: "rate limited: slow down, key sk-should-never-print",
+      class: "transient",
+      status: 429,
+      latencyMs: 1,
+    });
+    const l = new JudgeLane({
+      policies: parseJudgeFile(POLICY).policies,
+      provider: fakeProvider(failing),
+    });
+    const lines: string[] = [];
+    expect(await cliJudgeReplay([fixture(page)], l, (x) => lines.push(x))).toBe(0);
+    const r = JSON.parse(lines[0] ?? "{}");
+    expect(r.failures).toEqual({ "transient:429": 1 });
+    expect(r.rows_abstained).toBe(3);
+    expect(lines[0]).not.toContain("slow down"); // counts only, never the endpoint's text
+  });
+
   test("without a lane it says what is missing", async () => {
     expect(await cliJudgeReplay(["x.json"], undefined, () => {})).toBe(1);
   });
