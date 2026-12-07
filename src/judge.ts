@@ -94,7 +94,15 @@ const redactNamesDeep = (v: unknown, tokens: readonly string[]): unknown =>
         : v;
 
 /** Every string the judge sends out: secrets by shape, then contact details by shape. */
-const scrubText = (s: string): string => scrubIdentifiers(scrubSecrets(s));
+/** Scrubbed, and well-formed: a lone surrogate (a tool's own truncation, a bad decode) serializes
+ * as an escape an endpoint may refuse with a 400, losing the whole batch for one character. */
+const scrubText = (s: string): string => scrubIdentifiers(scrubSecrets(s)).toWellFormed();
+/** The first `n` UTF-16 units, never ending inside a surrogate pair. */
+const cut = (s: string, n: number): string => {
+  if (s.length <= n) return s;
+  const last = s.charCodeAt(n - 1);
+  return s.slice(0, last >= 0xd800 && last <= 0xdbff ? n - 1 : n);
+};
 
 import type { ToolDef } from "./tools";
 
@@ -889,7 +897,7 @@ export function resolveAsk(ask: JudgeAsk, runInput: string | undefined): string 
       if (text !== scrubText(rest.slice(0, stop))) return undefined;
     }
   } else text = scrubText(rest);
-  text = text.trim().slice(0, ASK_CHARS);
+  text = cut(text.trim(), ASK_CHARS);
   return text ? text : undefined;
 }
 
@@ -1279,7 +1287,7 @@ export function resolveRowsAt(
   return undefined;
 }
 
-const clip = (s: string, n: number) => (s.length <= n ? s : `${s.slice(0, n)}…`);
+const clip = (s: string, n: number) => (s.length <= n ? s : `${cut(s, n)}…`);
 /** Every string that leaves the box goes through here: scrub FIRST (a secret split by a clip
  * would survive a whole-state scrub), then bound. */
 const leaf = (s: string, n: number) => clip(scrubText(s), n);
@@ -1800,7 +1808,11 @@ export class JudgeLane {
           // must not cool the lane down for every other run.
           const ours = r.class === "timeout" && ac.signal.aborted;
           if (ours) d.skipped = d.skipped ?? "deadline";
-          else if (++this.failures >= COOLDOWN_AFTER) this.cooldownUntil = this.now() + COOLDOWN_MS;
+          // A refused request (a 4xx about what we sent) is about this batch, not the endpoint:
+          // it would fail again on retry and says nothing about the next batch. Counting it
+          // paused the lane on three bad batches and blanked every healthy result behind them.
+          else if (r.class !== "request" && ++this.failures >= COOLDOWN_AFTER)
+            this.cooldownUntil = this.now() + COOLDOWN_MS;
           // Dispatched and not answered, whoever cut it (the endpoint, or our own deadline): the
           // provider may have billed the input. Charge the estimate so nothing judges for free.
           if (r.class === "timeout" || r.class === "transient")
@@ -1820,6 +1832,8 @@ export class JudgeLane {
             status: "error",
             "error.class": r.class,
             ...(r.status ? { http_status: r.status } : {}),
+            ...(r.code ? { "error.code": r.code } : {}),
+            request_chars: JSON.stringify(req).length,
             "error.message": r.error,
           });
           continue;

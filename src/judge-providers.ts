@@ -37,6 +37,9 @@ export type JudgeResult =
       error: string;
       class: ProviderErrorClass | "timeout";
       status?: number;
+      /** The endpoint's own error code when its body names one as a plain identifier. A closed
+       * shape, so it can ride telemetry where the endpoint's prose (which may echo a row) cannot. */
+      code?: string;
       latencyMs: number;
     };
 
@@ -74,18 +77,38 @@ async function timed<T>(
   }
 }
 
+/** The error code an endpoint's JSON body names, if it is a plain identifier: `error.code`,
+ * `error.type`, `code`, `type`, or `error` itself. Anything else (prose, a number, an echo) is
+ * not a code. */
+export function errorCodeOf(body: string): string | undefined {
+  let v: unknown;
+  try {
+    v = JSON.parse(body);
+  } catch {
+    return undefined;
+  }
+  if (!isObj(v)) return undefined;
+  const e = v.error;
+  const found = [isObj(e) ? e.code : undefined, isObj(e) ? e.type : undefined, v.code, v.type, e];
+  return found.find((c): c is string => typeof c === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(c));
+}
+
 const fail = (
   t0: number,
   error: string,
   cls: ProviderErrorClass | "timeout",
   status?: number,
-): JudgeResult => ({
-  ok: false,
-  error: scrubText(error).slice(0, 200),
-  class: cls,
-  ...(status ? { status } : {}),
-  latencyMs: Math.round(performance.now() - t0),
-});
+): JudgeResult => {
+  const code = status ? errorCodeOf(error) : undefined;
+  return {
+    ok: false,
+    error: scrubText(error).slice(0, 200),
+    class: cls,
+    ...(status ? { status } : {}),
+    ...(code ? { code } : {}),
+    latencyMs: Math.round(performance.now() - t0),
+  };
+};
 
 /** No model at all: a lane that runs checks-only policies. Any question abstains, unpriced. */
 export const noneProvider = (): JudgeProvider => ({
