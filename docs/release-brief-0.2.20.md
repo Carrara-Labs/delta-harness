@@ -116,6 +116,31 @@ values.
   error.
 - Telemetry arrival, worst per run: 1.5 to 2.0 s.
 
+## Wider battery on the released image, before the fleet roll
+
+**Pass, 2026-12-07 08:51 to about 09:45 UTC.** Asked for by the operator before any lane with
+real users moves: every chat shape and every job stage on the same four test lanes, on
+`ghcr.io/carrara-labs/delta-harness:0.2.20`. **17 of 17 runs succeeded.**
+
+- Chat lane: a plain chat, a people list, a company list, a report, and one Deep Sourcing run to
+  its end (the sourcing link: 570 s, 563 rows fetched, 50 kept, complete at its target).
+- Job lanes: research, alignment and a catch-up, calibration (brief, three turns, analysis), and
+  sourcing in two turns with votes between. Sourcing is the stage neither gate had run.
+- 447 tool results, 1 tool error (the app refusing a wrong save; the agent corrected it in 32 s).
+  No error event, no run ended on a limit, no fallback. One model retry: no response headers
+  within 30 s, retried once.
+- No app call near 60 s. The longest, 28.8 s, was the data provider's own wait. Telemetry
+  arrival: 1.9 s at the 90th percentile, 2.7 s at worst.
+- Four compactions. The summaries left out 46 identifiers and the engine appended all 46. Each
+  was followed by one low-cache call, then recovery.
+- Against the same run families on 0.2.17 (the fleet, 2 to 6 December): cache share of main-loop
+  input 90 to 95% against 89 to 95% on the job families; steps and cost per run in range.
+- Seven reflections, none kept a note. On the fleet 15 of 167 keep one, so none in seven clean
+  runs is expected.
+
+Not exercised by this battery: the step-limit hand-back and the self-file rewrite, because no
+run reached a limit and the lane's file is not full. Both were forced in the gate above.
+
 ## What was published
 
 Release run 47669802640, 15:57 UTC: verify, four binaries, the container, the GitHub release and
