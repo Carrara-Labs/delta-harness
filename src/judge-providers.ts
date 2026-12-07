@@ -137,6 +137,10 @@ export function typesafeProvider(cfg: TypesafeConfig): JudgeProvider {
             questions,
           }),
           signal: ac.signal,
+          // A fresh socket (Bun reads this as "do not pool"): a lane resumed from a suspend can
+          // hold a pooled connection whose far end is gone, and this call would wait on it until
+          // the deadline and abstain for every row.
+          keepalive: false,
         });
         const text = await res.text();
         if (!res.ok) return fail(t0, text, providerErrorClass(res.status, text), res.status);

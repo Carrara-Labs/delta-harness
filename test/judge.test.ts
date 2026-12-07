@@ -578,6 +578,8 @@ describe("the typesafe provider", () => {
       expect(r.costUsd).toBeCloseTo(42, 6);
     }
     expect(seen?.url).toBe(cfg.url);
+    // Never a pooled socket: after a suspend its far end can be gone (see 0.2.19).
+    expect(seen?.init.keepalive).toBe(false);
     expect((seen?.init.headers as Record<string, string>).Authorization).toBe("Bearer KEY-XYZ");
     const body = JSON.parse(String(seen?.init.body));
     expect(String(seen?.init.body)).not.toContain("KEY-XYZ");

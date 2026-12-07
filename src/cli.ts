@@ -584,6 +584,81 @@ export async function cliJudgeTest(argv: string[], env: NodeJS.ProcessEnv): Prom
  * hash the operator pins in judge.json (`tool.recipes.promoted`). The file is parsed the way a
  * run would load it and the hash recomputed from its normalized definition, so what is pinned
  * is exactly what would run. Nothing is written. */
+/** `delta judge replay <fixture.json>...`: score stored tool results with the daemon's own judge
+ * lane and print one JSON line per fixture. Same policy, projection, redaction and batching as a
+ * live lane; no agent, no run, nothing written. A fixture is what `judge test` reads:
+ * `{tool, args?, input, prior_inputs?, result}`. For each: the scores by row index, and the rows
+ * a `filter` at the policy's `reject` cut would have removed. This calls the classifier for real,
+ * so it needs what the lane needs (a key and `DELTA_JUDGE_EGRESS=1`, or a chat provider). */
+export async function cliJudgeReplay(
+  argv: string[],
+  lane: import("./judge").JudgeLane | undefined,
+  out: (line: string) => void = console.log,
+): Promise<number> {
+  const { policyApplies } = await import("./judge");
+  if (!argv.length || argv.includes("--help")) {
+    console.error("usage: delta judge replay <fixture.json> [more.json ...]");
+    return 2;
+  }
+  if (!lane) {
+    console.error(
+      "judge replay: no judge lane (needs judge.json, and DELTA_JUDGE_KEY + DELTA_JUDGE_EGRESS=1 or a chat provider)",
+    );
+    return 1;
+  }
+  let failed = 0;
+  for (const path of argv) {
+    try {
+      const fx = JSON.parse(readFileSync(resolve(path), "utf8")) as Record<string, unknown>;
+      const tool = String(fx.tool ?? "");
+      const args = (fx.args && typeof fx.args === "object" ? fx.args : {}) as Record<
+        string,
+        unknown
+      >;
+      const policy = lane.policies.find((p) => p.tool === tool && policyApplies(p, args));
+      if (!policy) {
+        out(JSON.stringify({ fixture: path, skipped: "no policy for this tool and these args" }));
+        continue;
+      }
+      const d = await lane.judge(
+        policy,
+        {
+          result: typeof fx.result === "string" ? fx.result : JSON.stringify(fx.result),
+          runInput: typeof fx.input === "string" ? fx.input : undefined,
+          priorInputs: Array.isArray(fx.prior_inputs) ? fx.prior_inputs.map(String) : [],
+          callId: path,
+          deadlineMs: 120_000, // a replay has no turn waiting on it
+        },
+        () => {},
+      );
+      // `scores` is for the first thresholded (else first) question; the cut is its `reject`.
+      const cut = Object.values(policy.reject ?? {})[0];
+      out(
+        JSON.stringify({
+          fixture: path,
+          policy: d.policy,
+          ...(d.skipped ? { skipped: d.skipped } : {}),
+          rows_in: d.rows_in,
+          rows_judged: d.rows_judged,
+          rows_abstained: d.rows_abstained,
+          rows_capped: d.rows_capped,
+          scores: d.scores,
+          ...(cut !== undefined
+            ? { reject: cut, removed: d.scores.filter(([, s]) => s < cut).map(([i]) => i) }
+            : {}),
+          calls: d.calls,
+          cost_usd: d.cost_usd,
+          model: d.model,
+        }),
+      );
+    } catch (e) {
+      failed++;
+      out(JSON.stringify({ fixture: path, error: e instanceof Error ? e.message : String(e) }));
+    }
+  }
+  return failed ? 1 : 0;
+}
+
 export async function cliJudgePromote(argv: string[]): Promise<number> {
   const { parseRecipeFile, recipeHash, RECIPE_DIR, RECIPE_NAME } = await import("./judge-recipes");
   const arg = argv[0];

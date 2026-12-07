@@ -69,6 +69,7 @@ No `require` rule, no judge tool, no shelf, nothing the agent must write or read
   "when": {"arg": "endpoint", "matches": ["people-search", "nlp-search/run"]},
   "rows": ["payload.output.results.people", "payload.output.data"],
   "row_fields": ["headline", "location", "locality", "current_job", "experiences", "skills"],
+  "redact_names": ["name", "first_name", "last_name"],
   "ask": {"from": "run.input", "after": ": \"\"\"", "until": "\"\"\"\n", "thread": 4},
   "questions": {"fits": {"instructions": "Does `row` fit the ask? Judge only what the row shows: the current title and company, the location, earlier roles and companies, the skills. A requirement the row cannot show (dates, tenure, years of experience, education, anything not in these fields) is not a reason to say no. Say no only when the row contradicts the ask: a different role or function, a different location, a company the ask excludes."}},
   "threshold": {"fits": 0.5}, "reject": {"fits": 0.35},

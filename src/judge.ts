@@ -30,7 +30,72 @@ import {
   runChecks,
 } from "./judge-checks";
 import type { JudgeBatch, JudgeProvider, JudgeResult } from "./judge-providers";
-import { scrubText } from "./scrub";
+import { scrubText as scrubSecrets } from "./scrub";
+
+/** Personal identifiers a classifier has no use for. Secrets are scrubbed by shape already;
+ * this adds the three kinds of contact detail that have a shape too. A person's NAME has none
+ * and is not caught here: keep it out of `row_fields`, and treat an ask that names someone as
+ * leaving the box with that name. Deliberately narrow: an `https://` link, a linkedin.com path
+ * and an email address are unmistakable, while a bare `node.js/react` in a skills list is not a
+ * link and must reach the classifier as written. */
+const IDENTIFIERS: [RegExp, string][] = [
+  [/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b/g, "[email]"],
+  [/\bhttps?:\/\/[^\s"'<>)\]]+/gi, "[link]"],
+  [/\b(?:[a-z0-9-]+\.)*linkedin\.com\/[^\s"'<>)\]]+/gi, "[link]"],
+];
+export function scrubIdentifiers(s: string): string {
+  let out = s;
+  for (const [re, as] of IDENTIFIERS) out = out.replace(re, as);
+  return out;
+}
+/** Phone numbers, in the ask only: nine to fifteen digits with the usual separators. Not applied
+ * to row fields, where the same shape is a date range (`2019-01 - 2024-03`) the judge needs. */
+export const scrubPhones = (s: string): string =>
+  s.replace(/(?<![\w.])[+(]?\d(?:[\s().-]*\d){8,14}(?![\w.])/g, "[phone]");
+
+/** The tokens of a row's own name, read from the fields the operator says hold it. A name has no
+ * shape, so it can only be removed where the row itself says what it is. Each whole value; each
+ * word, trimmed of punctuation at its ends; each hyphen part. A word or part needs three
+ * characters (a two-letter token such as "Ai" or "Li" would wipe "AI" out of every role); a whole
+ * value needs two. Longest first, so a whole name goes before its parts. */
+export function nameTokens(row: Record<string, unknown>, paths: readonly string[]): string[] {
+  const set = new Set<string>();
+  for (const p of paths) {
+    const v = getPath(row, p);
+    if (typeof v !== "string") continue;
+    const whole = v.trim();
+    if (whole.length >= 2) set.add(whole);
+    for (const w of whole.split(/\s+/)) {
+      const word = w.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+      if (word.length >= 3) set.add(word);
+      for (const part of word.split("-")) if (part.length >= 3) set.add(part);
+    }
+  }
+  return [...set].sort((a, b) => b.length - a.length);
+}
+
+/** Replace each token where it stands as a whole word, whatever its case and whichever
+ * apostrophe it is written with. */
+export function redactNames(text: string, tokens: readonly string[]): string {
+  let out = text;
+  for (const t of tokens) {
+    const body = t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/['’‘ʼ]/g, "['’‘ʼ]");
+    out = out.replace(new RegExp(`(?<![\\p{L}\\p{N}])${body}(?![\\p{L}\\p{N}])`, "giu"), "[name]");
+  }
+  return out;
+}
+const redactNamesDeep = (v: unknown, tokens: readonly string[]): unknown =>
+  typeof v === "string"
+    ? redactNames(v, tokens)
+    : Array.isArray(v)
+      ? v.map((x) => redactNamesDeep(x, tokens))
+      : v && typeof v === "object"
+        ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, redactNamesDeep(x, tokens)]))
+        : v;
+
+/** Every string the judge sends out: secrets by shape, then contact details by shape. */
+const scrubText = (s: string): string => scrubIdentifiers(scrubSecrets(s));
+
 import type { ToolDef } from "./tools";
 
 export type JudgeQuestion = {
@@ -103,6 +168,10 @@ export type JudgePolicy = {
   kind?: { path: string; is: string };
   /** Row keys (dot paths) copied into the judge state. Explicit: nothing else leaves the box. */
   row_fields: string[];
+  /** Row fields that hold the row's own name (a person's `name`, `first_name`, `last_name`).
+   * Their words are removed from every string of that row that leaves for the classifier.
+   * Unset = nothing removed: on a list of companies the name IS the evidence. */
+  redact_names?: string[];
   /** The judge as a REQUIRED parameter of the fetch (slice 2c): when the call's `when.arg` is one
    * of `matches` (and not exempted by `unless`), the call must carry `arg` (a judgment: a shelf
    * recipe, or one adapted for this ask) or it is refused before anything is fetched; the
@@ -213,6 +282,7 @@ const POLICY_KEYS: ReadonlySet<string> = new Set([
   "reject",
   "combine",
   "row_fields",
+  "redact_names",
   "ask",
   "questions",
   "mode",
@@ -725,6 +795,7 @@ function parsePolicy(name: string, v: unknown): JudgePolicy {
     ...(isObj(v.kind) ? { kind: { path: v.kind.path as string, is: v.kind.is as string } } : {}),
     ...(require ? { require } : {}),
     row_fields: v.row_fields as string[],
+    ...(redactNamesOf(v.redact_names, at) ? { redact_names: v.redact_names as string[] } : {}),
     ask,
     questions,
     ...(derive ? { derive } : {}),
@@ -774,6 +845,19 @@ function parseAsk(v: unknown, at: (m: string) => Error): JudgeAsk {
 }
 
 /** The policy for a tool, if any (exact names only in this slice). */
+/** `redact_names`: absent, or up to six dot paths. Returns whether it is set. */
+function redactNamesOf(v: unknown, at: (m: string) => Error): boolean {
+  if (v === undefined) return false;
+  if (
+    !Array.isArray(v) ||
+    !v.length ||
+    v.length > 6 ||
+    !v.every((p) => typeof p === "string" && /^[\w.[\]]+$/.test(p))
+  )
+    throw at("redact_names must be one to six row field paths");
+  return true;
+}
+
 export function policyFor(policies: readonly JudgePolicy[], tool: string): JudgePolicy | undefined {
   return policies.find((p) => p.tool === tool);
 }
@@ -1423,8 +1507,12 @@ export function buildRequest(
           : {}),
       };
   return {
-    ask: scrubText(ask),
-    rows: rows.map((r) => projectRow(r, policy.row_fields, policy.derive, now)),
+    ask: scrubPhones(scrubText(ask)),
+    rows: rows.map((r) => {
+      const out = projectRow(r, policy.row_fields, policy.derive, now);
+      const names = policy.redact_names?.length ? nameTokens(r, policy.redact_names) : [];
+      return names.length ? (redactNamesDeep(out, names) as Record<string, unknown>) : out;
+    }),
     questions,
   };
 }

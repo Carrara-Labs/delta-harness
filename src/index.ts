@@ -14,6 +14,7 @@ import {
   cliDev,
   cliInit,
   cliJudgePromote,
+  cliJudgeReplay,
   cliJudgeTest,
   cliSend,
   cliWatch,
@@ -244,6 +245,10 @@ if (process.argv[2] === "judge" && process.argv[3] === "promote")
 const cfg = loadConfig();
 
 if (process.argv[2] === "bundle") process.exit(await cliBundle(process.argv.slice(3), cfg));
+// After the config: a replay calls the classifier, so it needs the lane exactly as the daemon
+// builds it (provider, key, egress switch), on a throwaway in-memory database.
+if (process.argv[2] === "judge" && process.argv[3] === "replay")
+  process.exit(await cliJudgeReplay(process.argv.slice(4), buildDeps(cfg, ":memory:").judge));
 
 if (process.argv[2] === "run") {
   // Oneshot: fresh in-memory state, one run, answer on stdout, exit code = status.
