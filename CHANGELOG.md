@@ -15,6 +15,9 @@ All notable changes to this project are documented here. The format is based on
   now made only when the first answer was cut off, or when the missing values are more than the
   appended list can hold. Events are unchanged: `identifiers_missing` and `identifiers_appended`
   on `compaction`, one `model.call` with purpose `summary` per call made.
+- **A utility model call's event says why the model stopped.** `gen_ai.response.finish_reasons`
+  now rides the `model.call` events of summaries, reflections, research and the self-file
+  rewrite, as it does on the main loop's.
 
 ## [0.2.20] - 2026-12-06
 

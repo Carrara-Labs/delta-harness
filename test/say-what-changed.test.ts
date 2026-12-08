@@ -99,6 +99,8 @@ describe("S3 utility-tier calls are visible", () => {
     expect(seen[0]?.purpose).toBe("summary");
     expect(seen[0]?.["gen_ai.usage.input_tokens"]).toBe(1000);
     expect(seen[0]?.cache_hit_pct).toBe(40);
+    // Why it stopped, as the main loop's calls say it: a summary cut at `length` is visible.
+    expect(seen[0]?.["gen_ai.response.finish_reasons"]).toEqual(["stop"]);
     // A cache write that the wire reported rides as its own attribute (the count fed cost since
     // 0.2.16 but never left the process); none reported → no key, not a zero.
     expect(seen[0]).not.toHaveProperty(["gen_ai.usage.cache_write_tokens"]); // array form: dots are a path otherwise

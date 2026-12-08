@@ -120,6 +120,9 @@ export function emitUtilityCall(
       costUsd: number;
     };
     latencyMs?: number;
+    /** Why the model stopped. A summary or a self-file rewrite cut at `length` looks like any
+     * other call without it. */
+    finishReason?: string;
     error?: string;
     status?: number;
   },
@@ -157,6 +160,7 @@ export function emitUtilityCall(
     tier: "utility",
     purpose,
     ...(r.latencyMs !== undefined ? { latency_ms: r.latencyMs } : {}),
+    ...(r.finishReason ? { "gen_ai.response.finish_reasons": [r.finishReason] } : {}),
     ...(beforeTurn !== undefined ? { before_turn: beforeTurn } : {}),
   });
 }
