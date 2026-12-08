@@ -76,6 +76,18 @@ const ASK_CAP = 4_000; // bound on the pinned original request
 const SUMMARY_CAP = 8_000; // bound on the persisted summary body (can't itself become the bloat)
 const IDS_APPENDIX_MAX = 2_000; // A-1: identifier appendix, reserved INSIDE the summary cap
 const IDS_MAX_ID_LEN = 120; // an "identifier" longer than this is a blob, not an id
+/** The misses the appendix can carry: bounded per id and in aggregate. */
+function appendable(missing: string[]): string[] {
+  const keep: string[] = [];
+  let total = 0;
+  for (const id of missing) {
+    if (id.length > IDS_MAX_ID_LEN) continue;
+    if (total + id.length + 2 > IDS_APPENDIX_MAX) break;
+    keep.push(id);
+    total += id.length + 2;
+  }
+  return keep;
+}
 
 const SUMMARIZE_SYSTEM =
   "You compact an agent's working transcript so it can continue with less context. Produce EXACTLY these four sections, nothing else:\nGoal: the overall objective in one line.\nProgress: what's been done and every key FINDING, decision, name, date, and NUMBER so far.\nNext: what remains.\nArtifacts: files written (with paths), data gathered, links — anything needed to continue.\nBe specific and preserve EVERY path, number, date, name, and identifier verbatim. Under 350 words. This replaces the turns it summarizes, so lose nothing load-bearing.";
@@ -671,8 +683,9 @@ export async function maybeCompact(
     .join("\n");
   const ids = extractIdentifiers(said.join("\n"), untrusted.join("\n"), priorText);
 
-  // Summarize, then AUDIT that those identifiers survived; retry ONCE with the misses listed if too
-  // many dropped (a quality guard). Every attempt's usage is charged.
+  // Summarize, then AUDIT that those identifiers survived; retry ONCE with the misses listed when
+  // the answer was cut or the misses are more than the appendix can carry. Every attempt's usage
+  // is charged.
   let summaryRaw = "";
   let summaryFinish = "";
   /** Every usable attempt, so a length retry can never REPLACE a better first candidate with a
@@ -719,7 +732,11 @@ export async function maybeCompact(
     // rejects these outright; we retry once with the audit feedback, then keep the better of the
     // two, because a truncated summary still beats no summary on the overflow path.
     if (res.finishReason === "length" && attempt === 0) continue;
-    if (missing.length * 4 <= ids.length) break; // ≤25% dropped (strict) → accept
+    // The appendix below carries every miss verbatim, so a second call is worth its seconds
+    // only when the misses do not fit there. Until 0.2.21 the retry fired above 25% missing:
+    // on the fleet that was 88% of 805 summaries in 30 days, about 16 s each, and after it a
+    // quarter of the identifiers were still missing and all of them rode the appendix.
+    if (appendable(missing).length === missing.length) break;
   }
   if (candidates.length) {
     const best = [...candidates].sort(
@@ -761,21 +778,11 @@ export async function maybeCompact(
   // elide would grow the row past the cap and could flip the shrink gate). DEFANGED (H3a): the
   // anchor classes now include URLs, emails and names harvested from attacker-influenced tool
   // output, so the appendix can no longer assume its charset is delimiter-free.
-  let idAppendix = "";
-  let appended = 0;
-  if (missing.length) {
-    const keep: string[] = [];
-    let total = 0;
-    for (const id of missing) {
-      if (id.length > IDS_MAX_ID_LEN) continue;
-      if (total + id.length + 2 > IDS_APPENDIX_MAX) break;
-      keep.push(id);
-      total += id.length + 2;
-    }
-    appended = keep.length;
-    if (keep.length)
-      idAppendix = `\n\nLoad-bearing values from the compacted turns (verbatim):\n${defang(keep.join(", "))}`;
-  }
+  const carried = appendable(missing);
+  const appended = carried.length;
+  const idAppendix = carried.length
+    ? `\n\nLoad-bearing values from the compacted turns (verbatim):\n${defang(carried.join(", "))}`
+    : "";
   // hard bound in CODE, not just the prompt — appendix chars come out of the same cap
   const summary = elide(summaryRaw, Math.max(0, SUMMARY_CAP - idAppendix.length));
 

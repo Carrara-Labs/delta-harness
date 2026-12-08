@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+- **A context summary is made in one model call, not two, in almost every case.** After a summary
+  the engine checks which names, links and numbers it left out and appends them verbatim. It
+  also called the model a second time whenever more than a quarter were missing. On one
+  fleet that second call ran on 712 of 805 summaries in 30 days, added about 16 s to each,
+  and left the same quarter missing, all of it carried by the appended list. The second call is
+  now made only when the first answer was cut off, or when the missing values are more than the
+  appended list can hold. Events are unchanged: `identifiers_missing` and `identifiers_appended`
+  on `compaction`, one `model.call` with purpose `summary` per call made.
+
 ## [0.2.20] - 2026-12-06
 
 Four things found while 0.2.19 was tested on a real fleet. A run that reaches its step limit

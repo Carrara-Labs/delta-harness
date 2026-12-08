@@ -346,7 +346,21 @@ describe("maybeCompact (W2 unit)", () => {
     expect(summary.split("</historical_context>").length - 1).toBe(1);
   });
 
-  test("audits the summary and retries once when load-bearing numbers are dropped", async () => {
+  // Fleet data, 30 days to 2026-12-08: the audit's retry fired on 712 of 805 summaries (above 25%
+  // of identifiers missing), added about 16 s each, and after it a quarter of the identifiers were
+  // still missing and every one of them rode the appendix. So the appendix is the carrier, and a
+  // second call is made only for what it cannot hold.
+  const dropsAll = "Goal: g\nProgress: found something\nNext: n\nArtifacts: none";
+  const summaryOf = (db: ReturnType<typeof openDb>) =>
+    (
+      active(db).find(
+        (m) =>
+          typeof (m as { content?: unknown }).content === "string" &&
+          (m as { content: string }).content.includes("earlier turns compacted"),
+      ) as { content: string }
+    ).content;
+
+  test("identifiers the summary dropped ride the appendix: one call, no retry", async () => {
     const db = openDb(":memory:");
     const events = new Events(db);
     const msgs: ChatMsg[] = [
@@ -357,33 +371,68 @@ describe("maybeCompact (W2 unit)", () => {
       msgs.push({ role: i % 2 ? "assistant" : "user", content: `filler ${i} ${"x".repeat(60)}` });
     seedSession(db, msgs);
     let calls = 0;
-    const stub = async () => {
-      calls++;
-      // Attempt 1 DROPS both identifiers; attempt 2 (after the audit feedback) reproduces them.
-      return ok({
-        role: "assistant",
-        content:
-          calls === 1
-            ? "Goal: g\nProgress: found something\nNext: n\nArtifacts: none"
-            : "Goal: g\nProgress: the secret code is 84729, found in year 2019\nNext: n\nArtifacts: none",
-      });
-    };
+    const seen: Record<string, unknown>[] = [];
+    events.on((e) => {
+      if (e.type === "compaction") seen.push(e.data as Record<string, unknown>);
+    });
     await maybeCompact(
       db,
       events,
-      stub,
+      async () => {
+        calls++;
+        return ok({ role: "assistant", content: dropsAll });
+      },
       "s",
       { sessionId: "s" },
       { recentBudgetTokens: 20, anchorRunId: "r" },
     );
-    expect(calls).toBe(2); // audited → retried once
-    const summary = active(db).find(
-      (m) =>
-        typeof (m as { content?: unknown }).content === "string" &&
-        (m as { content: string }).content.includes("earlier turns compacted"),
-    ) as { content: string };
-    expect(summary.content).toContain("84729"); // the dropped identifier was recovered
-    expect(summary.content).toContain("2019");
+    expect(calls).toBe(1);
+    // Every identifier the summary left out is in the committed row all the same.
+    expect(summaryOf(db)).toContain("84729");
+    expect(summaryOf(db)).toContain("2019");
+    const ev = seen.find((e) => e.reason === "committed");
+    expect(ev?.identifiers_missing).toBe(ev?.identifiers_appended);
+    expect(ev?.identifiers_missing as number).toBeGreaterThan(0);
+  });
+
+  test("misses the appendix cannot hold get the one retry, with the misses listed", async () => {
+    const db = openDb(":memory:");
+    const events = new Events(db);
+    // More identifier text than the appendix's 2,000 characters: long links, addresses and slugs.
+    const long = (i: number, n: number) => `${String.fromCharCode(97 + i)}`.repeat(n);
+    const links = Array.from({ length: 8 }, (_, i) => `https://example.com/${long(i, 95)}`);
+    const mails = Array.from({ length: 6 }, (_, i) => `${long(i, 50)}@${long(i, 50)}.example`);
+    const slugs = Array.from(
+      { length: 8 },
+      (_, i) => `${long(i, 20)}-${long(i, 20)}-${long(i, 20)}-${long(i, 20)}-${long(i, 20)}`,
+    );
+    const all = [...links, ...mails, ...slugs];
+    expect(all.join(", ").length).toBeGreaterThan(2_000);
+    const msgs: ChatMsg[] = [{ role: "user", content: "collect the sources" }];
+    for (let i = 0; i < 12; i++)
+      msgs.push({
+        role: i % 2 ? "assistant" : "user",
+        content: `${all.slice(i * 2, i * 2 + 2).join(" ")} ${"x".repeat(900)}`,
+      });
+    seedSession(db, msgs);
+    const asked: string[] = [];
+    await maybeCompact(
+      db,
+      events,
+      async (req) => {
+        asked.push(String(req.messages[0]?.content));
+        return ok({
+          role: "assistant",
+          content: asked.length === 1 ? dropsAll : `Goal: g\nProgress: ${all.join(" ")}\nNext: n`,
+        });
+      },
+      "s",
+      { sessionId: "s" },
+      { recentBudgetTokens: 20, anchorRunId: "r" },
+    );
+    expect(asked).toHaveLength(2); // one retry, never a loop
+    expect(asked[1]).toContain("DROPPED these load-bearing values");
+    expect(summaryOf(db)).toContain(links[0] as string);
   });
 
   // The exact engine framing a real compaction summary carries (must match compaction.ts).
