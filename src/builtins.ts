@@ -27,7 +27,7 @@ import {
   trashFile,
 } from "./files";
 import type { Usage } from "./provider";
-import { currentSelf, looksLikeSpineEcho } from "./self";
+import { currentSelf, looksLikeSpineEcho, SELF_ARCHIVE } from "./self";
 import { assertPublicUrl } from "./ssrf";
 import { elide, type TodoItem, type ToolCtx, type ToolDef, type Tools } from "./tools";
 import type { Vault } from "./vault";
@@ -126,21 +126,29 @@ const codeCliResolves = (bin: string, workspace: string): boolean =>
 //   • DELTA.md is the SELF-file: writable, but ONLY through the `remember` tool (atomic +
 //     snapshotted + size-checked) — the generic tools refuse it so it can't be truncated
 //     or deleted without a backup (codex #8).
+//   • DELTA.archive.md holds what a self-file rewrite dropped: the engine writes it, the
+//     model reads and searches it.
 //   • .env* / delta.env / .delta hold secrets + daemon state (incl. the revision store) —
 //     off-limits to file tools entirely (codex #6).
 const OPERATOR_FILE_ERROR =
   "[tool error] that file is operator-owned (it steers your system prompt) — propose the change to your operator instead of writing it yourself";
 const SELF_FILE_ERROR =
   "[tool error] DELTA.md is your own living file — update it with the `remember` tool (it snapshots the old version and size-checks it), not write_file/move/delete";
+const SELF_ARCHIVE_ERROR =
+  "[tool error] DELTA.archive.md is the engine's record of lessons dropped from DELTA.md — read or search it; to keep a lesson again, put it back with the `remember` tool";
 const RESERVED_FILE_ERROR =
   "[tool error] that path holds secrets or daemon state (.env / .delta) — off-limits to file tools";
 
 /** Classify a workspace path for the write guard. Paths outside the workspace are already
  * rejected by `confine`, so anything here starting with the workspace prefix is in-tree. */
-function fileClass(workspace: string, abs: string): "self" | "operator" | "reserved" | "ok" {
+function fileClass(
+  workspace: string,
+  abs: string,
+): "self" | "archive" | "operator" | "reserved" | "ok" {
   if (abs !== workspace && !abs.startsWith(`${workspace}/`)) return "ok";
   const rel = abs === workspace ? "" : abs.slice(workspace.length + 1);
   if (rel === SELF_FILE) return "self";
+  if (rel === SELF_ARCHIVE) return "archive";
   if (FIXED_OPERATOR_FILES.has(rel)) return "operator";
   if (
     rel === ".env" ||
@@ -162,6 +170,8 @@ function guardWrite(workspace: string, abs: string, scratchDir?: string): string
   switch (fileClass(workspace, abs)) {
     case "self":
       return SELF_FILE_ERROR;
+    case "archive":
+      return SELF_ARCHIVE_ERROR;
     case "operator":
       return OPERATOR_FILE_ERROR;
     case "reserved":

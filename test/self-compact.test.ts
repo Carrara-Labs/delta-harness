@@ -7,7 +7,7 @@
 // old file is kept as a revision.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatRequest, ModelResult } from "../src/provider";
@@ -25,6 +25,9 @@ const seedOf = () => `${SEED}Desk ${++made}.\n`;
 const fileOf = (n: number, tail = "", seed = seedOf()) =>
   `${seed}\n## Learned\n${Array.from({ length: n }, (_, i) => lesson(i)).join("\n")}\n${tail}`;
 const SHORT = "- Check the ledger before answering any item request.\n- Cite the source inline.";
+// The one line the engine keeps at the top of rewritten notes.
+const NOTE =
+  "- **Lessons dropped from this file to make room are kept in `DELTA.archive.md`.** Search it before working out again a name, a request shape or a limit you may have known.";
 
 const dirs: string[] = [];
 function ws(content: string): string {
@@ -49,9 +52,13 @@ function harness(content: string, answer: (req: ChatRequest) => ModelResult) {
     { workspace, selfMaxBytes: CAP, allowSelfWrite: true },
   );
   const read = () => readFileSync(join(workspace, "DELTA.md"), "utf8");
+  const archive = () => {
+    const p = join(workspace, "DELTA.archive.md");
+    return existsSync(p) ? readFileSync(p, "utf8") : "";
+  };
   const run = () =>
     compactSelf({ ...deps, workspace, selfMaxBytes: CAP }, { sessionId: "s", runId: "r" });
-  return { deps, seen, read, run };
+  return { deps, seen, read, archive, run };
 }
 
 describe("compactSelf", () => {
@@ -70,7 +77,9 @@ describe("compactSelf", () => {
     expect(await h.run()).toBe(true);
     const after = h.read();
     const seed = before.slice(0, before.indexOf("\n## Learned"));
-    expect(after).toBe(`${seed}\n## Learned\n${SHORT}\n\n# Contacts\nOps desk: extension 12.\n`);
+    expect(after).toBe(
+      `${seed}\n## Learned\n${NOTE}\n${SHORT}\n\n# Contacts\nOps desk: extension 12.\n`,
+    );
     // One call, no tools, and the model saw its whole notes, not a cut copy.
     expect(h.seen).toHaveLength(1);
     expect(h.seen[0]?.tools ?? []).toHaveLength(0);
@@ -86,7 +95,67 @@ describe("compactSelf", () => {
       before: Buffer.byteLength(before),
       bytes: Buffer.byteLength(after),
       cap: CAP,
+      archived: 54,
     });
+  });
+
+  // Fleet, 2026-12-08: the first three rewrites each lost a few exact values (request shapes,
+  // limits, a path), and a busy lane rewrote again 12 hours later. What a rewrite drops is set
+  // aside where the agent can search it, in its original words.
+  test("what the rewrite drops is kept in DELTA.archive.md, in its original words", async () => {
+    const before = fileOf(54, "\n# Contacts\nOps desk: extension 12.\n");
+    const h = harness(before, () => textResult(`${lesson(7)}\n${SHORT}`));
+    expect(await h.run()).toBe(true);
+    const kept = h.archive();
+    expect(kept).toMatch(
+      /^# Lessons dropped from DELTA\.md to make room\n\n## \d{4}-\d{2}-\d{2}\n/,
+    );
+    expect(kept).toContain(lesson(0));
+    expect(kept).toContain(lesson(53));
+    // A lesson the rewrite kept is not archived, and no other section ever is.
+    expect(kept).not.toContain(lesson(7));
+    expect(kept).not.toContain("Ops desk");
+    // The model was not shown the engine's line, and the file carries it once.
+    expect(JSON.stringify(h.seen[0]?.messages)).not.toContain("DELTA.archive.md");
+    expect(h.read().split(NOTE)).toHaveLength(2);
+  });
+
+  test("a second rewrite adds only what is new, and the line stays single", async () => {
+    const h = harness(fileOf(54), () => textResult(SHORT));
+    expect(await h.run()).toBe(true);
+    const first = h.archive();
+    // The file fills again: the same lessons come back, plus one new one.
+    const path = join(h.deps.workspace, "DELTA.md");
+    const refill = `${h.read()}${Array.from({ length: 54 }, (_, i) => lesson(i)).join("\n")}\n- A new lesson about refunds.\n`;
+    writeFileSync(path, refill);
+    expect(await h.run()).toBe(true);
+    const second = h.archive();
+    expect(second.startsWith(first)).toBe(true);
+    const added = second.slice(first.length);
+    expect(added).toContain("A new lesson about refunds.");
+    expect(added).not.toContain("Lesson 3:"); // already archived the first time
+    expect(h.read().split(NOTE)).toHaveLength(2);
+    // The model never saw the engine's line as a note it could rewrite.
+    expect(JSON.stringify(h.seen[1]?.messages)).not.toContain("DELTA.archive.md");
+  });
+
+  test("the archive is bounded: the oldest rewrites go first", async () => {
+    const h = harness(fileOf(54), () => textResult(SHORT));
+    const old = Array.from(
+      { length: 40 },
+      (_, i) =>
+        `## 2026-01-${String(i + 1).padStart(2, "0")}\n${`- old lesson ${i} ${"x".repeat(80)}\n`.repeat(100)}`,
+    ).join("\n");
+    writeFileSync(join(h.deps.workspace, "DELTA.archive.md"), old);
+    expect(Buffer.byteLength(old)).toBeGreaterThan(300_000);
+    expect(await h.run()).toBe(true);
+    const kept = h.archive();
+    expect(Buffer.byteLength(kept)).toBeLessThan(260_000);
+    expect(kept).not.toContain("old lesson 0 ");
+    expect(kept).toContain("old lesson 39 ");
+    expect(kept).toContain(lesson(53));
+    // It still opens with the title and a whole dated block, not half a line.
+    expect(kept).toMatch(/^# Lessons dropped from DELTA\.md to make room\n\n## 2026-01-\d\d\n/);
   });
 
   test("a file over the cap, written from outside, is brought back under it", async () => {

@@ -219,6 +219,17 @@ describe("move / delete / grep", () => {
     writeFileSync(join(ws, "DELTA.md"), "id");
     expect(await run("delete_file", { path: "DELTA.md" })).toContain("remember");
     expect(await run("move_file", { from: "DELTA.md", to: "x.md" })).toContain("remember");
+    // DELTA.archive.md is what a self-file rewrite dropped: the engine writes it, and the model
+    // reads and searches it but cannot overwrite, move or delete it.
+    writeFileSync(join(ws, "DELTA.archive.md"), "## 2026-12-08\n- the bulk call takes 50 ids\n");
+    for (const [tool, args] of [
+      ["write_file", { path: "DELTA.archive.md", content: "gone" }],
+      ["delete_file", { path: "DELTA.archive.md" }],
+      ["move_file", { from: "DELTA.archive.md", to: "x.md" }],
+    ] as const)
+      expect(await run(tool, args)).toContain("lessons dropped from DELTA.md");
+    expect(await run("read_file", { path: "DELTA.archive.md" })).toContain("50 ids");
+    expect(await run("grep", { pattern: "50 ids" })).toContain("DELTA.archive.md:2:");
     // Secrets + daemon state are off-limits to file tools entirely (codex #6).
     for (const path of [".env", "delta.env", ".env.local"]) {
       expect(await run("write_file", { path, content: "x" })).toContain(".env");

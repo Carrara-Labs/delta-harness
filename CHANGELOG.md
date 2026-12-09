@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+- **What a self-file rewrite drops is kept in `DELTA.archive.md`.** Every line of the Learned
+  notes that the rewrite no longer holds is appended there in its original words, under a dated
+  heading, and one line at the top of the notes says where it is. The agent can read and search
+  the file; only the engine writes it (the file tools refuse it, as they refuse `DELTA.md`). It
+  is bounded at 256 KB, oldest rewrites first out. `self.compacted` gains `archived`, the number
+  of lines set aside. Measured with a live model: asked for a request shape the notes no longer
+  held, an agent found it in 8 of 8 runs with the line; asked to apply a house style the notes
+  no longer held, it looked in 1 of 6. So it recovers what an agent knows it is missing, not
+  what it does not know it forgot.
+
 ## [0.2.20] - 2026-12-06
 
 Four things found while 0.2.19 was tested on a real fleet. A run that reaches its step limit

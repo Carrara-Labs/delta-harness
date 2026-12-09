@@ -217,6 +217,47 @@ const closesSection = (line: string, level: number): boolean => {
 const COMPACT_AT = 0.9; // of the cap: the line the self.pressure warning already draws
 const COMPACT_TO = 0.6; // the target, so one rewrite buys many runs of room to learn
 const COMPACT_ACCEPT = 0.8; // an answer that leaves the file above this did not do the job
+/** Where the lessons a rewrite dropped are kept, beside the self-file: a plain file the agent
+ * can read and search, and that only the engine writes. */
+export const SELF_ARCHIVE = "DELTA.archive.md";
+const ARCHIVE_MAX = 256_000; // bytes; the oldest rewrites go first
+/** The one line a rewrite keeps at the top of the notes. Without it the archive is a file the
+ * agent has no reason to open (measured: 6 of 8 runs found a dropped request shape without
+ * the line, 8 of 8 with it). */
+const ARCHIVE_NOTE = `- **Lessons dropped from this file to make room are kept in \`${SELF_ARCHIVE}\`.** Search it before working out again a name, a request shape or a limit you may have known.`;
+const withoutNote = (notes: string): string =>
+  notes
+    .split("\n")
+    .filter((l) => l.trim() !== ARCHIVE_NOTE)
+    .join("\n");
+
+/** Set aside, never drop: every line of the old notes that the new ones no longer hold goes to
+ * the archive under a dated heading, in its original words. A rewrite sheds a few exact values
+ * each time (seen on the fleet: request shapes, limits, a path), and on a busy lane it runs
+ * daily; this turns that loss into a search. Returns how many lines were added. Best-effort. */
+function archiveDropped(workspace: string, before: string, after: string): number {
+  try {
+    const abs = resolve(workspace, SELF_ARCHIVE);
+    const old = existsSync(abs) ? safeRead(abs) : "";
+    const have = new Set([...after.split("\n"), ...old.split("\n")].map((l) => l.trim()));
+    const gone = before.split("\n").filter((l) => l.trim() && !have.has(l.trim()));
+    if (!gone.length) return 0;
+    const title = `# Lessons dropped from ${SELF_FILE} to make room\n`;
+    let body = `${old.startsWith(title) ? old.slice(title.length) : old}\n## ${new Date().toISOString().slice(0, 10)}\n${gone.join("\n")}\n`;
+    // Over the bound, cut at the first dated heading that leaves the rest under it.
+    if (Buffer.byteLength(body, "utf8") > ARCHIVE_MAX) {
+      const at = body.indexOf("\n## ", body.length - ARCHIVE_MAX);
+      body = at < 0 ? body.slice(-ARCHIVE_MAX) : body.slice(at);
+    }
+    const tmp = `${abs}.${process.pid}.tmp`;
+    writeFileSync(tmp, title + body);
+    renameSync(tmp, abs);
+    return gone.length;
+  } catch {
+    return 0;
+  }
+}
+
 /** Files whose rewrite the model ANSWERED and the checks refused, by content hash: a file the
  * model cannot shrink must not cost a call after every run. A call that failed outright (the
  * provider was down, the machine was suspended under it) is not recorded, so the next finished
@@ -230,7 +271,9 @@ const compactTried = new Set<string>();
  * reassembled byte for byte); the write goes through `writeSelf` with the file it read as base,
  * so a `remember` that landed meanwhile wins and the old version is kept as a revision; and an
  * answer that is empty, not short enough, or shaped like a section or a whole prompt is dropped.
- * Returns whether the file was rewritten. Background, best-effort: it never throws. */
+ * What the rewrite drops is not lost: it goes to `DELTA.archive.md`, and one line at the top of
+ * the notes says so. Returns whether the file was rewritten. Background, best-effort: it never
+ * throws. */
 export async function compactSelf(
   deps: {
     db: Database;
@@ -251,12 +294,15 @@ export async function compactSelf(
     if (!part) return false;
     // What the notes may weigh for the whole file to land on the target. No room means the
     // operator's own text fills the file: a config problem no rewrite of the notes can fix.
-    const room = Math.floor(cap * COMPACT_TO) - size(part.head) - size(part.tail);
-    if (room < 200 || room >= size(part.notes)) return false;
+    // The archive line is the engine's: the model never sees it, and its bytes are reserved.
+    const mine = withoutNote(part.notes);
+    const room =
+      Math.floor(cap * COMPACT_TO) - size(part.head) - size(part.tail) - size(ARCHIVE_NOTE) - 1;
+    if (room < 200 || room >= size(mine)) return false;
     const key = String(Bun.hash(raw));
     if (compactTried.has(key)) return false;
 
-    const have = size(part.notes);
+    const have = size(mine);
     const ask: ChatMsg[] = [
       {
         role: "system",
@@ -265,13 +311,16 @@ export async function compactSelf(
       },
       {
         role: "user",
-        content: `Your identity, for reference only (do not repeat it):\n\n${part.head}\nYour Learned notes as they stand:\n\n${part.notes}\n\n---\nThe notes are ${have} bytes. They must come down to at most ${room} bytes, about ${Math.round((room / have) * 100)}% of what they are now. That is a hard limit, not a goal.\nFirst merge duplicates and drop what is stale, was a one-off, or is already said by another line or by your identity. If that is not enough, and it may not be, choose: keep whole the lessons you would most regret losing, and drop the others entirely. What you cannot work out again comes first: an exact name, an argument or request shape, a number, a limit you found by failing. A principle your identity already states comes last. A dropped lesson costs less than every lesson blurred. Stay close to the original wording of what you keep: do not invent, generalise or soften.\nReply with the new notes only, in the same format, with no heading and no preamble.`,
+        content: `Your identity, for reference only (do not repeat it):\n\n${part.head}\nYour Learned notes as they stand:\n\n${mine}\n\n---\nThe notes are ${have} bytes. They must come down to at most ${room} bytes, about ${Math.round((room / have) * 100)}% of what they are now. That is a hard limit, not a goal.\nFirst merge duplicates and drop what is stale, was a one-off, or is already said by another line or by your identity. If that is not enough, and it may not be, choose: keep whole the lessons you would most regret losing, and drop the others entirely. What you cannot work out again comes first: an exact name, an argument or request shape, a number, a limit you found by failing. A principle your identity already states comes last. A dropped lesson costs less than every lesson blurred. Stay close to the original wording of what you keep: do not invent, generalise or soften.\nReply with the new notes only, in the same format, with no heading and no preamble.`,
       },
     ];
     // Why the answer cannot be written, or null. Two tries: a model cannot count bytes, so when
     // the first answer is only too long it is told by how much, once, as `remember` does.
     let why: "too_long" | "cut_off" | "empty" | "shape" | null = null;
     let next = "";
+    let notes = "";
+    const assemble = (noted: boolean) =>
+      `${part.head}${noted ? `${ARCHIVE_NOTE}\n` : ""}${notes}\n${part.tail ? `\n${part.tail}` : ""}`;
     for (let attempt = 0; attempt < 2; attempt++) {
       // No output cap of its own: on a model that thinks, a cap sized to the answer is spent on
       // the thinking and the notes come back cut (seen live: 1,447 of 1,447 tokens used, 300
@@ -280,8 +329,8 @@ export async function compactSelf(
       emitUtilityCall(deps.events, spine, "self_compact", result);
       // Nothing is learned about the file from a call that failed: the next run tries again.
       if (!result.ok) return false;
-      const notes = (result.message.content ?? "").trim();
-      next = `${part.head}${notes}\n${part.tail ? `\n${part.tail}` : ""}`;
+      notes = withoutNote(result.message.content ?? "").trim();
+      next = assemble(true);
       why = outputCapped(result.finishReason)
         ? "cut_off" // a fragment: writing it would drop every lesson the model had not reached
         : !notes
@@ -321,8 +370,17 @@ export async function compactSelf(
       );
       return false;
     }
+    // Archive first: a line the file no longer holds must already be findable. If the archive
+    // could not be written and none exists, the notes go out without a line that points nowhere.
+    const archived = archiveDropped(ws, mine, notes);
+    if (!existsSync(resolve(ws, SELF_ARCHIVE))) next = assemble(false);
     if (!writeSelf(deps.db, ws, next, cap, raw).ok) return false;
-    deps.events.emit("self.compacted", spine, { before: size(raw), bytes: size(next), cap });
+    deps.events.emit("self.compacted", spine, {
+      before: size(raw),
+      bytes: size(next),
+      cap,
+      archived,
+    });
     return true;
   } catch {
     return false;
