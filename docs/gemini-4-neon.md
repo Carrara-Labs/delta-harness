@@ -29,6 +29,23 @@ DELTA_REASONING_EFFORT=medium
 
 Leave out sampling settings and any per-step output cap; Delta sends neither for this model.
 
+**Switching a lane that runs Claude on Anthropic's API.** OpenRouter has to be the primary
+provider. A model listed only on a `DELTA_PROVIDERS` entry is reached only when the primary
+fails with an error worth failing over for (auth, rate limit, server error). Neon's id sent to
+Anthropic's API is a plain 4xx, so the run would fail. Change only these:
+
+- unset `MODEL_API`, which selects the Chat Completions wire;
+- set `MODEL_BASE_URL=https://openrouter.ai/api/v1`;
+- unset `MODEL_API_KEY` so `OPENROUTER_API_KEY` is used (a defined but empty one blocks it), or
+  set it to the OpenRouter key;
+- set `DELTA_MODEL_PRIMARY=google/gemini-4-neon` and `DELTA_REASONING_EFFORT`;
+- unset `DELTA_MODEL_FALLBACKS` and `DELTA_PROVIDERS` if a failing Neon call must not be
+  answered by another model.
+
+`DELTA_STEP_MAX_TOKENS` is read only by the Anthropic wire, so it can stay. A
+`DELTA_MODEL_PRICES` table without a Gemini row keeps the built-in price. The utility model now
+goes through OpenRouter too.
+
 ## What Delta does for Gemini
 
 | | |
