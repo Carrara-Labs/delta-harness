@@ -990,13 +990,19 @@ export function rollingMarks(
 export function carriesReasoningDetails(baseUrl: string, model: string): boolean {
   return baseUrl.includes("openrouter.ai") && /gemini/i.test(model);
 }
+/** Signatures a Gemini request was refused with, by content hash. Google validates a signature
+ * it is sent (one altered character is a 400, measured live), so a signature it will not take
+ * must cost one retry, not the run: the request is repeated without them, and when that
+ * succeeds they are remembered here and left out from then on. Process-local and bounded. */
+const refusedDetails = new Set<string>();
+const detailsKey = (details: unknown[]): string => String(Bun.hash(JSON.stringify(details)));
 
 function withPromptCache(
   messages: ChatMsg[],
   model: string,
   cacheTtl?: "1h",
   ephemeralCount = 0,
-  carry = false,
+  carry: ((details: unknown[]) => boolean) | false = false,
 ): unknown[] {
   const framed = messages.map((m) => {
     if (m.role === "tool") return { ...m, content: untrustedToolResult(m.content) };
@@ -1006,7 +1012,9 @@ function withPromptCache(
     // holds for OpenRouter's reasoning details on any host that is not OpenRouter.
     if (m.role === "assistant" && (m.reasoningItems || m.phase || m.reasoningDetails)) {
       const { reasoningItems: _r, phase: _p, reasoningDetails: details, ...rest } = m;
-      return carry && details?.length ? { ...rest, reasoning_details: details } : rest;
+      return carry && details?.length && carry(details)
+        ? { ...rest, reasoning_details: details }
+        : rest;
     }
     return m;
   });
@@ -1070,6 +1078,8 @@ async function streamOnce(
   cfg: ProviderConfig,
   model: string,
   req: ChatRequest,
+  /** Signatures to leave out of this attempt: the one retry after a refused request. */
+  without?: Set<string>,
 ): Promise<ModelResult> {
   const start = performance.now();
   const timeoutMs = cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -1084,9 +1094,22 @@ async function streamOnce(
   let emitted = false; // streamed text to the consumer → a retry would double-render
   const openrouter = cfg.baseUrl.includes("openrouter.ai");
   const carry = carriesReasoningDetails(cfg.baseUrl, model);
+  const sent: string[] = []; // the signatures this request carries
   const body: Record<string, unknown> = {
     model,
-    messages: withPromptCache(req.messages, model, cfg.cacheTtl, req.ephemeralCount, carry),
+    messages: withPromptCache(
+      req.messages,
+      model,
+      cfg.cacheTtl,
+      req.ephemeralCount,
+      carry &&
+        ((details) => {
+          const key = detailsKey(details);
+          if (refusedDetails.has(key) || without?.has(key)) return false;
+          sent.push(key);
+          return true;
+        }),
+    ),
     stream: true,
     stream_options: { include_usage: true },
   };
@@ -1108,8 +1131,11 @@ async function streamOnce(
   // effort→budget per routed model); a direct OpenAI-compatible endpoint takes the flat
   // `reasoning_effort`. Either is ignored by a non-reasoning model on most gateways.
   if (req.reasoningEffort) {
-    if (openrouter) body.reasoning = { effort: req.reasoningEffort };
-    else body.reasoning_effort = req.reasoningEffort;
+    // Gemini 4 always thinks: `none` is a 400 ("Reasoning is mandatory for this endpoint"),
+    // so it becomes the lowest level, as on the Anthropic wire's adaptive mode.
+    const effort = carry && req.reasoningEffort === "none" ? "low" : req.reasoningEffort;
+    if (openrouter) body.reasoning = { effort };
+    else body.reasoning_effort = effort;
   }
 
   // Resolve the bearer before the request: static key, or a broker-minted
@@ -1158,6 +1184,20 @@ async function streamOnce(
   if (!res.ok || !res.body) {
     const text = await res.text().catch(() => "");
     if (req.signal?.aborted) return { ok: false, model, error: "aborted", aborted: true };
+    // A 400 on a request that carried signatures: once more without them. The gateway's error
+    // does not say why ("Provider returned error"), so the retry is what tells: if it goes
+    // through, the signatures were the cause and are not sent again.
+    if (res.status === 400 && sent.length && !without) {
+      const again = await streamOnce(cfg, model, req, new Set(sent));
+      if (again.ok) {
+        if (refusedDetails.size > 2000) refusedDetails.clear();
+        for (const key of sent) refusedDetails.add(key);
+        console.error(
+          `[wire] ${model} refused ${sent.length} carried thought signature(s) with a 400; the request went through without them`,
+        );
+        return again;
+      }
+    }
     const retryAfter =
       res.status === 429 ? parseRetryAfter(res.headers.get("retry-after")) : undefined;
     return {

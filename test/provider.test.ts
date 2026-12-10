@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import {
   anthropicSupportsFast,
   anthropicUsesAdaptive,
+  type ChatMsg,
   chat,
   chatVia,
   FAST_MODE_BETA,
@@ -157,6 +158,84 @@ describe("provider streaming", () => {
       const sent = (second.messages as Array<Record<string, unknown>>)[1];
       expect(sent?.reasoning_details).toEqual(details);
       expect(sent?.reasoningDetails).toBeUndefined(); // the wire name only, never ours
+    });
+
+    const step = (id: string, data: string): ChatMsg[] => [
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id, type: "function", function: { name: "lookup", arguments: "{}" } }],
+        reasoningDetails: [{ type: "reasoning.encrypted", data }],
+      },
+      { role: "tool", tool_call_id: id, content: "{}" },
+    ];
+
+    // Google validates a signature it is sent: live, one altered character was a 400.
+    test("a refused signature costs one retry, not the run, and is not sent again", async () => {
+      const bodies: Array<Record<string, unknown>> = [];
+      reset((n, body) => {
+        bodies.push(body);
+        // The gateway's 400 does not say why; only a request that still carries the bad one fails.
+        if (JSON.stringify(body.messages).includes("BAD1"))
+          return new Response(JSON.stringify({ error: { message: "Provider returned error" } }), {
+            status: 400,
+          });
+        return sse(delta({ content: `ok ${n}` }, "stop"));
+      });
+      const c = cfg({ baseUrl: orUrl, models: ["google/gemini-4-neon"], maxRetries: 0 });
+      const history: ChatMsg[] = [
+        { role: "user", content: "hi" },
+        ...step("call_1", "BAD1"),
+        ...step("call_2", "GOOD2"),
+      ];
+      const r = await chat(c, { messages: history });
+      expect(r.ok).toBe(true);
+      expect(bodies).toHaveLength(2); // the refused request, then the same one with no signatures
+      expect(JSON.stringify(bodies[1]?.messages)).not.toContain("reasoning_details");
+      // From then on the refused ones stay out and no request is wasted on them; a signature
+      // from a later step is carried as usual.
+      const next = await chat(c, { messages: [...history, ...step("call_3", "NEW3")] });
+      expect(next.ok).toBe(true);
+      expect(bodies).toHaveLength(3);
+      const sent = JSON.stringify(bodies[2]?.messages);
+      expect(sent).not.toContain("BAD1");
+      expect(sent).toContain("NEW3");
+    });
+
+    test("a 400 that is not about signatures is still an error, and nothing is forgotten", async () => {
+      let n = 0;
+      reset(() => {
+        n++;
+        return new Response(JSON.stringify({ error: { message: "bad tool schema" } }), {
+          status: 400,
+        });
+      });
+      const c = cfg({ baseUrl: orUrl, models: ["google/gemini-4-neon"], maxRetries: 0 });
+      const messages: ChatMsg[] = [{ role: "user", content: "hi" }, ...step("call_9", "KEEP9")];
+      const r = await chat(c, { messages });
+      expect(r.ok).toBe(false);
+      expect(n).toBe(2); // one retry without them, no more
+      // The signature was not the cause, so the next request carries it again.
+      let seen = "";
+      reset((_, body) => {
+        seen = JSON.stringify(body.messages);
+        return sse(delta({ content: "ok" }, "stop"));
+      });
+      await chat(c, { messages });
+      expect(seen).toContain("KEEP9");
+    });
+
+    test("effort none becomes low: Gemini 4 cannot stop thinking", async () => {
+      let seen: Record<string, unknown> = {};
+      reset((_, body) => {
+        seen = body;
+        return sse(delta({ content: "ok" }, "stop"));
+      });
+      await chat(cfg({ baseUrl: orUrl, models: ["google/gemini-4-neon"], maxRetries: 0 }), {
+        messages: [{ role: "user", content: "hi" }],
+        reasoningEffort: "none",
+      });
+      expect(seen.reasoning).toEqual({ effort: "low" });
     });
 
     test("another model on OpenRouter is left as it was", async () => {

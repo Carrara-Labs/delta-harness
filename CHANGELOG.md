@@ -13,6 +13,10 @@ All notable changes to this project are documented here. The format is based on
   and sent back unchanged, for Gemini models on OpenRouter only; it never reaches another host.
   Measured live on Gemini 4 Neon, a six-step tool loop: without it the model spent no thinking
   tokens on the steps between the first and the last; with it, 18 to 36 on each.
+  Google validates a signature it is sent, so a refused one costs one retry and not the run:
+  on a 400 the request is repeated without signatures, and when that goes through they are not
+  sent again. A carried signature does not count toward the request size estimate. Effort
+  `none` is sent as `low` for these models, which cannot stop thinking.
 - **A price and window for `gemini-4-neon`**: $3 in, $15 out, $0.15 cached per million,
   1,048,576 tokens. A direct endpoint no longer meters $0.
 - **Thinking tokens on `model.call`**: `gen_ai.usage.reasoning_tokens`, where the Chat
