@@ -1011,6 +1011,9 @@ export function carriesReasoningDetails(
  * the response that made it, so nothing outside that conversation is touched. Process-local
  * and bounded. */
 const refusedDetails = new Set<string>();
+const REFUSED_MAX = 2000;
+/** Test seam: how many refused signatures are remembered. */
+export const refusedDetailsCount = (): number => refusedDetails.size;
 const detailsKey = (details: unknown[]): string => String(Bun.hash(JSON.stringify(details)));
 
 function withPromptCache(
@@ -1203,11 +1206,18 @@ async function streamOnce(
     // A 400 on a request that carried signatures: once more without them. The gateway's error
     // does not say why ("Provider returned error"), so the retry is what tells: if it goes
     // through, the signatures were the cause and are not sent again.
-    if (res.status === 400 && sent.length && !without) {
-      const again = await streamOnce(cfg, model, req, new Set(sent));
+    // The retry lives inside this call's own deadline: it gets what is left of it, and none
+    // is made when under a second remains.
+    const left = timeoutMs - (performance.now() - start);
+    if (res.status === 400 && sent.length && !without && left > 1000) {
+      const again = await streamOnce({ ...cfg, timeoutMs: left }, model, req, new Set(sent));
       if (again.ok) {
-        if (refusedDetails.size > 2000) refusedDetails.clear();
-        for (const key of sent) refusedDetails.add(key);
+        for (const key of sent) {
+          // Bounded as it grows: the oldest goes first (a Set keeps insertion order).
+          if (refusedDetails.size >= REFUSED_MAX)
+            refusedDetails.delete(refusedDetails.values().next().value as string);
+          refusedDetails.add(key);
+        }
         console.error(
           `[wire] ${model} refused ${sent.length} carried thought signature(s) with a 400; the request went through without them`,
         );

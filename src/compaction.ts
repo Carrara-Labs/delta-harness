@@ -507,6 +507,9 @@ export async function maybeCompact(
   // difference: it goes back on the rows that are kept. Google checks the signatures of the
   // current turn's calls, and a kept one survives a rewritten prefix (measured live).
   const signatures = new Map<number, unknown[]>();
+  // What a row really weighs on the wire, for the measurements of rows left as they are.
+  const rawBytes = new Map(rowsRaw.map((r) => [r.id, bytes(r.msg)]));
+  const weigh = (rs: Row[]) => rs.reduce((n, r) => n + (rawBytes.get(r.id) ?? bytes(r.msg)), 0);
   const rows = rowsRaw.map((r) => {
     let msg = stripReasoningItems(r.msg);
     if (msg.includes('"reasoningDetails"')) {
@@ -610,8 +613,9 @@ export async function maybeCompact(
   // summarized a SINGLE turn purely to reach the demotion. The prefix stays ACTIVE here: nothing
   // is summarized, so nothing may be dropped; only the tail rows are replaced by bounded copies.
   const activeBytes = rowsRaw.reduce((n, r) => n + bytes(r.msg), 0);
-  const demotedBytes =
-    prefix.reduce((n, r) => n + bytes(r.msg), 0) + kept.reduce((n, r) => n + bytes(r.msg), 0);
+  // The prefix stays active exactly as stored on this path, so it is measured as stored: on the
+  // stripped view its carried blobs would count as savings that never happen.
+  const demotedBytes = weigh(prefix) + kept.reduce((n, r) => n + bytes(r.msg), 0);
   // force (overflow recovery) accepts ANY reduction here too: the provider has already refused the
   // prompt, so discarding a sub-5% win and falling through to summarization is strictly worse.
   if (demotedAny && demotedBytes < activeBytes * (opts.force ? 1 : MATERIAL)) {
@@ -630,7 +634,7 @@ export async function maybeCompact(
       reason: "demoted",
       demoted_only: true,
       demoted: true,
-      tail_bytes_before: tail.reduce((n, r) => n + bytes(r.msg), 0),
+      tail_bytes_before: weigh(tail),
       tail_bytes_after: kept.reduce((n, r) => n + bytes(r.msg), 0),
       summary_tokens: 0,
       summary_cost_usd: 0,
@@ -955,7 +959,7 @@ export async function maybeCompact(
     identifiers_appended: appended,
     // The RETAINED TAIL only. Measuring the whole active set (or including the new summary) lets
     // the prefix-to-summary reduction dominate and hides the tail change this is meant to score.
-    tail_bytes_before: tail.reduce((n, r) => n + bytes(r.msg), 0),
+    tail_bytes_before: weigh(tail),
     tail_bytes_after: kept.reduce((n, r) => n + bytes(r.msg), 0),
     summary_tokens: sumUsage.output,
     summary_cost_usd: sumUsage.costUsd,

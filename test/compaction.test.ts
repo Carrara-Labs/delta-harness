@@ -967,51 +967,114 @@ describe("reasoning carry across compaction (M1, 0.2.16)", () => {
 });
 
 describe("Gemini thought signatures through a compaction", () => {
+  const sigOf = (i: number) => `S${i}-${"Z".repeat(1200)}`;
   const signed = (i: number, sig: boolean): ChatMsg[] => [
     { role: "user", content: `question ${i} ${"q".repeat(300)}` },
     {
       role: "assistant",
       content: `answer ${i} ${"a".repeat(300)}`,
-      ...(sig
-        ? { reasoningDetails: [{ type: "reasoning.encrypted", data: `S${i}-${"Z".repeat(1200)}` }] }
-        : {}),
+      ...(sig ? { reasoningDetails: [{ type: "reasoning.encrypted", data: sigOf(i) }] } : {}),
     },
   ];
   async function compacted(sig: boolean) {
     const db = openDb(":memory:");
     const events = new Events(db);
+    const seen: Record<string, unknown>[] = [];
+    events.on((e) => {
+      if (e.type === "compaction") seen.push(e.data as Record<string, unknown>);
+    });
+    const asked: string[] = [];
     seedSession(db, Array.from({ length: 12 }, (_, i) => signed(i, sig)).flat());
     await maybeCompact(
       db,
       events,
-      okSummary,
+      async (req) => {
+        asked.push(JSON.stringify(req.messages));
+        return okSummary(req);
+      },
       "s",
       { sessionId: "s" },
       { recentBudgetTokens: 400, anchorRunId: "r" },
     );
-    return active(db);
+    return { rows: active(db), asked, event: seen.find((e) => e.reason === "committed") };
   }
 
   test("signatures do not cost retained history: the same visible tail with and without", async () => {
     const [withSig, without] = [await compacted(true), await compacted(false)];
-    expect(withSig.length).toBe(without.length);
+    expect(withSig.rows.length).toBe(without.rows.length);
     const visible = (rows: ChatMsg[]) =>
       rows.map((m) => (typeof m.content === "string" ? m.content : ""));
-    expect(visible(withSig).slice(1)).toEqual(visible(without).slice(1)); // row 0 is the summary
+    expect(visible(withSig.rows).slice(1)).toEqual(visible(without.rows).slice(1)); // row 0 is the summary
   });
 
-  test("the rows that are kept keep their signatures; the summary never sees one", async () => {
-    const rows = await compacted(true);
+  test("each kept row keeps its own signature, and the summarizer is never shown one", async () => {
+    const { rows, asked, event } = await compacted(true);
     const kept = rows.filter((m) => m.role === "assistant");
     expect(kept.length).toBeGreaterThan(0);
     for (const m of kept) {
+      // The signature of answer N is the one made with answer N, not a neighbour's.
+      const n = Number(/^answer (\d+) /.exec(String(m.content))?.[1]);
       const d = (m as { reasoningDetails?: Array<{ data: string }> }).reasoningDetails;
-      expect(d?.[0]?.data).toMatch(/^S\d+-Z{1200}$/);
+      expect(d?.[0]?.data).toBe(sigOf(n));
     }
-    const summary = rows.find(
-      (m) => typeof m.content === "string" && m.content.includes("earlier turns compacted"),
+    // What the summarizer was sent, not what it wrote back.
+    expect(asked.length).toBeGreaterThan(0);
+    for (const a of asked) expect(a).not.toContain("ZZZZZZZZ");
+    // The event measures the tail as it is on the wire, before and after: an unchanged signed
+    // tail does not appear to grow.
+    expect(event?.tail_bytes_after as number).toBeLessThanOrEqual(
+      event?.tail_bytes_before as number,
     );
-    expect(JSON.stringify(summary)).not.toContain("ZZZZZZZZ");
+  });
+});
+
+// On the demotion-only path the prefix stays active exactly as stored. Measured on the view
+// that has carried blobs set aside, a signed prefix looked like savings that never happen.
+describe("demotion-only shrink gate measures what stays on the wire", () => {
+  const ws = `${tmpdir()}/delta-spill-signed`;
+  const pathFor = (callId: string) => spillPathFor(ws, "r", callId);
+
+  test("a signed prefix is not counted as shed: the session really gets smaller", async () => {
+    await Bun.write(pathFor("c9"), "full original");
+    const db = openDb(":memory:");
+    const msgs: ChatMsg[] = [];
+    for (let i = 0; i < 8; i++) {
+      msgs.push({ role: "user", content: `q${i} ${"u".repeat(200)}` });
+      msgs.push({
+        role: "assistant",
+        content: `a${i} ${"v".repeat(200)}`,
+        reasoningDetails: [{ type: "reasoning.encrypted", data: "Z".repeat(20_000) }],
+      });
+    }
+    msgs.push({ role: "user", content: "last question" });
+    msgs.push({
+      role: "assistant",
+      content: null,
+      tool_calls: [{ id: "c9", type: "function", function: { name: "b", arguments: "{}" } }],
+    });
+    msgs.push({
+      role: "tool",
+      tool_call_id: "c9",
+      content: `${"F".repeat(4000)} full output saved to ${pathFor("c9")}`,
+    });
+    seedSession(db, msgs);
+    const size = () => active(db).reduce((n, m) => n + JSON.stringify(m).length, 0);
+    const before = size();
+    await maybeCompact(
+      db,
+      new Events(db),
+      okSummary,
+      "s",
+      { sessionId: "s" },
+      {
+        recentBudgetTokens: 300,
+        workspace: ws,
+        anchorRunId: "r",
+      },
+    );
+    // Dropping the 4 KB body alone is 2% of this session. Calling that a material win would
+    // leave 160 KB of signed prefix in every later request.
+    expect(size()).toBeLessThan(before * 0.5);
   });
 });
 

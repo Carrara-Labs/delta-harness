@@ -9,6 +9,7 @@ import {
   FAST_MODE_BETA,
   normalizeEffort,
   type ProviderConfig,
+  refusedDetailsCount,
   warmupWire,
 } from "../src/provider";
 
@@ -251,6 +252,49 @@ describe("provider streaming", () => {
       });
       await chat(c, { messages: [{ role: "user", content: "hi" }, ...step("call_5", "SIG5")] });
       expect(seen).toContain("SIG5");
+    });
+
+    test("the retry lives inside the call's own deadline: none is made with under a second left", async () => {
+      let n = 0;
+      reset(() => {
+        n++;
+        return new Response(JSON.stringify({ error: { message: "Provider returned error" } }), {
+          status: 400,
+        });
+      });
+      const c = cfg({
+        baseUrl: orUrl,
+        reasoningDetails: true,
+        models: ["google/gemini-4-neon"],
+        maxRetries: 0,
+        timeoutMs: 800,
+      });
+      const r = await chat(c, {
+        messages: [{ role: "user", content: "hi" }, ...step("call_6", "SIG6")],
+      });
+      expect(r.ok).toBe(false);
+      expect(n).toBe(1);
+    });
+
+    test("the refusal memo is bounded as it grows, not only between refusals", async () => {
+      reset((_, body) =>
+        JSON.stringify(body.messages).includes("reasoning_details")
+          ? new Response(JSON.stringify({ error: { message: "Provider returned error" } }), {
+              status: 400,
+            })
+          : sse(delta({ content: "ok" }, "stop")),
+      );
+      const c = cfg({
+        baseUrl: orUrl,
+        reasoningDetails: true,
+        models: ["google/gemini-4-neon"],
+        maxRetries: 0,
+      });
+      // One refused request that carried 2,500 signatures.
+      const many: ChatMsg[] = [{ role: "user", content: "hi" }];
+      for (let i = 0; i < 2500; i++) many.push(...step(`m_${i}`, `MANY${i}`));
+      expect((await chat(c, { messages: many })).ok).toBe(true);
+      expect(refusedDetailsCount()).toBeLessThanOrEqual(2000);
     });
 
     test("only Google's Gemini ids on OpenRouter's own host qualify", () => {
