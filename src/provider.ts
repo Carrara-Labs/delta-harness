@@ -1142,6 +1142,13 @@ async function streamOnce(
   // the same model family averaged 56.7% cache hit native (1,237 calls) against 24.6% over the
   // compatible wire (184 calls). Gated by host — see acceptsPromptCacheKey.
   if (req.cacheKey && acceptsPromptCacheKey(cfg)) body.prompt_cache_key = req.cacheKey.slice(0, 64);
+  // Gemini through OpenRouter: keep the whole conversation on one Google backend from its first
+  // request. OpenRouter spreads a model's requests over Vertex and AI Studio, and pins a
+  // conversation to one only after a cache hit, unless it carries `session_id`. A thought
+  // signature made on one backend is refused by the other (four independent reports, Dec 2026),
+  // and a new conversation's first calls rarely hit the cache, so without this the early steps
+  // of a run are the ones that can move.
+  if (carry && req.cacheKey) body.session_id = req.cacheKey.slice(0, 256);
   if (req.tools?.length) body.tools = req.tools;
   if (req.maxTokens)
     body[usesMaxCompletionTokens(cfg.baseUrl) ? "max_completion_tokens" : "max_tokens"] =

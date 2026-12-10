@@ -393,6 +393,35 @@ describe("provider streaming", () => {
       expect(seen.reasoning).toEqual({ effort: "low" });
     });
 
+    test("a Gemini conversation asks OpenRouter to keep it on one backend; others do not", async () => {
+      const bodies: Array<Record<string, unknown>> = [];
+      reset((_, body) => {
+        bodies.push(body);
+        return sse(delta({ content: "ok" }, "stop"));
+      });
+      const ask = { messages: [{ role: "user" as const, content: "hi" }], cacheKey: "sess_42" };
+      await chat(
+        cfg({
+          baseUrl: orUrl,
+          reasoningDetails: true,
+          models: ["google/gemini-4-neon"],
+          maxRetries: 0,
+        }),
+        ask,
+      );
+      await chat(
+        cfg({
+          baseUrl: orUrl,
+          reasoningDetails: true,
+          models: ["anthropic/claude-sonnet-5"],
+          maxRetries: 0,
+        }),
+        ask,
+      );
+      expect(bodies[0]?.session_id).toBe("sess_42");
+      expect(bodies[1]?.session_id).toBeUndefined();
+    });
+
     test("another model on OpenRouter is left as it was", async () => {
       reset(() => stepOne());
       const r = await chat(

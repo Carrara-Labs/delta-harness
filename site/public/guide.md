@@ -563,6 +563,32 @@ For an OpenAI-compatible Chat Completions endpoint, omit `MODEL_API`. Delta appe
 
 Model IDs pass through unchanged. `DELTA_MODEL_FALLBACKS` shares the primary base URL, wire, headers, and credential, so every ID in that list must be valid on that endpoint.
 
+### Gemini through OpenRouter
+
+Google's Gemini 4 Neon runs as an agent's main model through OpenRouter (since 0.2.21):
+
+```dotenv
+OPENROUTER_API_KEY=your-key
+DELTA_MODEL_PRIMARY=google/gemini-4-neon
+DELTA_REASONING_EFFORT=medium
+```
+
+Set the effort: unset, Neon thinks at `high`, about three times the thinking of `low`. It cannot
+stop thinking, so `none` is sent as `low`.
+
+For Google's Gemini models on OpenRouter's own host, Delta does four things:
+
+- It keeps each step's thought signature and sends it back unchanged, as Google requires;
+  without it the model does not think between tool calls.
+- If Google refuses a signature, the request is retried once without it.
+- It sends the session id as `session_id`, so a conversation stays on one Google backend: a
+  signature made on Vertex is refused by AI Studio.
+- It meters cost from a built-in price when OpenRouter reports none.
+
+Caching is Google's own and needs no setting: later calls of a conversation mostly hit, a new
+conversation's first call mostly does not. The tested setup, measurements and known issues are
+in [`docs/gemini-4-neon.md`](https://github.com/Carrara-Labs/delta-harness/blob/main/docs/gemini-4-neon.md).
+
 ### Provider and model failover
 
 There are two levels of failover:

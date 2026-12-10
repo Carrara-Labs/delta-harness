@@ -20,6 +20,9 @@ All notable changes to this project are documented here. The format is based on
   The host is matched on its parsed hostname and the model on Google's own ids
   (`gemini-...`, `google/gemini-...`); a proxy in front of OpenRouter opts in with
   `"reasoningDetails": true` on its provider entry.
+  The session id goes to OpenRouter as `session_id` for these models, so a conversation stays on
+  one Google backend from its first request: a signature made on Vertex is refused by AI Studio.
+  Setup, measured parameters and known issues: `docs/gemini-4-neon.md`.
 - **A price and window for `gemini-4-neon`**: $3 in, $15 out, $0.15 cached per million,
   1,048,576 tokens. A direct endpoint no longer meters $0.
 - **Thinking tokens on `model.call`**: `gen_ai.usage.reasoning_tokens`, where the Chat
