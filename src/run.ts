@@ -1307,6 +1307,9 @@ export async function executeRun(
         ...(result.usage.cacheWrite
           ? { "gen_ai.usage.cache_write_tokens": result.usage.cacheWrite }
           : {}),
+        ...(result.usage.reasoning !== undefined
+          ? { "gen_ai.usage.reasoning_tokens": result.usage.reasoning }
+          : {}),
         "gen_ai.usage.cost_usd": result.usage.costUsd,
         // NOT a health metric — its denominator grows with appended history. Kept because
         // consumers already chart it, but score on `cache_shortfall_tokens` instead.

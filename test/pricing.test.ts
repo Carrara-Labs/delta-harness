@@ -19,6 +19,10 @@ describe("resolvePrice", () => {
   });
   test("unknown model → null (caller keeps cost 0)", () => {
     expect(resolvePrice("some/unknown-model", BAKED_PRICES)).toBeNull();
+    // Gemini 4 Neon, with and without a gateway's vendor prefix; its window is the published one.
+    const neon = { in: 3, out: 15, cacheRead: 0.15, window: 1_048_576 };
+    expect(resolvePrice("gemini-4-neon", BAKED_PRICES)).toEqual(neon);
+    expect(resolvePrice("google/gemini-4-neon", BAKED_PRICES)).toEqual(neon);
   });
   test("opus-5 is priced on every id form (A10 — native + prefixed + versioned)", () => {
     // `window` rides along on this entry (S6) and must survive every id form — a versioned or

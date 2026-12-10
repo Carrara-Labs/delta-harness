@@ -54,6 +54,9 @@ export const BAKED_PRICES: Record<string, ModelPrice> = {
   "claude-haiku-4.5": { in: 1, out: 5, cacheRead: 0.1 }, // utility-model default
   "gpt-5.5": { in: 5, out: 30, cacheRead: 0.5 },
   "gemini-3.5-flash": { in: 1.5, out: 9, cacheRead: 0.15 },
+  // Google's pricing page, 2026-12-10. Implicit cache only: no write premium today. Thinking
+  // bills as output. Cache control with 1.25x writes is announced for 2027-01-12.
+  "gemini-4-neon": { in: 3, out: 15, cacheRead: 0.15, window: 1_048_576 },
   // Bench/fleet GLMs — without these the subscription paths meter $0 (verified live 2026-07-10).
   "glm-5.2": { in: 0.84, out: 2.64, cacheRead: 0.156 },
   "glm-5": { in: 0.6, out: 1.92, cacheRead: 0.12 },

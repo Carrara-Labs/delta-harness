@@ -93,6 +93,112 @@ describe("provider streaming", () => {
     expect(result.finishReason).toBe("stop");
   });
 
+  // Google requires a thought signature back with the first function call of every step.
+  // OpenRouter carries it as `reasoning_details`. Live, 2026-12-10: with the field dropped,
+  // Gemini 4 Neon spent 0 thinking tokens on 12 of 12 follow-up steps of a tool loop.
+  describe("Gemini's reasoning details through OpenRouter", () => {
+    const orUrl = `http://localhost:${server.port}/openrouter.ai/v1`;
+    const stepOne = () =>
+      sse(
+        delta({
+          reasoning_details: [
+            {
+              type: "reasoning.encrypted",
+              data: "AAAA",
+              format: "google-gemini-v1",
+              id: "call_1",
+              index: 0,
+            },
+          ],
+        }),
+        // A second piece of the same block: its data is joined, its type is not.
+        delta({ reasoning_details: [{ type: "reasoning.encrypted", data: "BBBB", index: 0 }] }),
+        delta({
+          tool_calls: [{ index: 0, id: "call_1", function: { name: "lookup", arguments: "{}" } }],
+        }),
+        delta({}, "tool_calls"),
+        {
+          usage: {
+            prompt_tokens: 100,
+            completion_tokens: 30,
+            completion_tokens_details: { reasoning_tokens: 21 },
+          },
+        },
+      );
+
+    test("kept as received, sent back unchanged, and thinking tokens are recorded", async () => {
+      let second: Record<string, unknown> = {};
+      reset((n, body) => {
+        if (n === 1) return stepOne();
+        second = body;
+        return sse(delta({ content: "done" }, "stop"));
+      });
+      const c = cfg({ baseUrl: orUrl, models: ["google/gemini-4-neon"], maxRetries: 0 });
+      const first = await chat(c, { messages: [{ role: "user", content: "hi" }] });
+      if (!first.ok) throw new Error(first.error);
+      const details = [
+        {
+          type: "reasoning.encrypted",
+          data: "AAAABBBB",
+          format: "google-gemini-v1",
+          id: "call_1",
+          index: 0,
+        },
+      ];
+      expect(first.message.reasoningDetails).toEqual(details);
+      expect(first.usage.reasoning).toBe(21);
+      await chat(c, {
+        messages: [
+          { role: "user", content: "hi" },
+          first.message,
+          { role: "tool", tool_call_id: "call_1", content: "{}" },
+        ],
+      });
+      const sent = (second.messages as Array<Record<string, unknown>>)[1];
+      expect(sent?.reasoning_details).toEqual(details);
+      expect(sent?.reasoningDetails).toBeUndefined(); // the wire name only, never ours
+    });
+
+    test("another model on OpenRouter is left as it was", async () => {
+      reset(() => stepOne());
+      const r = await chat(
+        cfg({ baseUrl: orUrl, models: ["anthropic/claude-sonnet-5"], maxRetries: 0 }),
+        {
+          messages: [{ role: "user", content: "hi" }],
+        },
+      );
+      if (!r.ok) throw new Error(r.error);
+      expect(r.message.reasoningDetails).toBeUndefined();
+    });
+
+    test("a stored signature never reaches a host that is not OpenRouter", async () => {
+      let seen: Record<string, unknown> = {};
+      reset((_, body) => {
+        seen = body;
+        return sse(delta({ content: "ok" }, "stop"));
+      });
+      // A lane that fell over from OpenRouter to a direct endpoint mid-run.
+      await chat(cfg({ models: ["gemini-4-neon"], maxRetries: 0 }), {
+        messages: [
+          { role: "user", content: "hi" },
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              { id: "call_1", type: "function", function: { name: "lookup", arguments: "{}" } },
+            ],
+            reasoningDetails: [{ type: "reasoning.encrypted", data: "AAAA" }],
+          },
+          { role: "tool", tool_call_id: "call_1", content: "{}" },
+        ],
+      });
+      const sent = (seen.messages as Array<Record<string, unknown>>)[1];
+      expect(sent?.reasoning_details).toBeUndefined();
+      expect(sent?.reasoningDetails).toBeUndefined();
+      expect(sent?.tool_calls).toHaveLength(1);
+    });
+  });
+
   describe("reasoning effort maps per wire", () => {
     let seen: Record<string, unknown> = {};
     const capture = () => {

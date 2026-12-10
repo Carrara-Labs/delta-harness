@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+- **Gemini through OpenRouter keeps its thought signatures.** Google requires the signature of
+  a tool-calling step back with the next request. OpenRouter carries it as `reasoning_details`,
+  which the Chat Completions wire dropped. It is now kept on the assistant message as received
+  and sent back unchanged, for Gemini models on OpenRouter only; it never reaches another host.
+  Measured live on Gemini 4 Neon, a six-step tool loop: without it the model spent no thinking
+  tokens on the steps between the first and the last; with it, 18 to 36 on each.
+- **A price and window for `gemini-4-neon`**: $3 in, $15 out, $0.15 cached per million,
+  1,048,576 tokens. A direct endpoint no longer meters $0.
+- **Thinking tokens on `model.call`**: `gen_ai.usage.reasoning_tokens`, where the Chat
+  Completions wire reports them. They are part of the output tokens, not added to them.
+
 ## [0.2.20] - 2026-12-06
 
 Four things found while 0.2.19 was tested on a real fleet. A run that reaches its step limit

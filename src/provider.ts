@@ -34,6 +34,12 @@ export type ChatMsg =
        * replay makes the model treat intermediate updates as final answers (vendor docs).
        * Replayed on the Responses wire only. */
       phase?: string;
+      /** OpenRouter's `reasoning_details` for a Gemini model: the opaque thought signature of
+       * a tool-calling step, kept as received and sent back unchanged on the next request to
+       * OpenRouter. Google requires it with the first function call of every step; without it
+       * the model does not think between tool calls (measured 2026-12-10: 0 thinking tokens
+       * on 12 of 12 follow-up steps, against 9 to 36 with it). Never sent to another host. */
+      reasoningDetails?: unknown[];
     }
   | { role: "tool"; tool_call_id: string; content: string };
 
@@ -58,6 +64,8 @@ export type Usage = {
   cacheWrite: number;
   total: number;
   costUsd: number;
+  /** Thinking tokens, where the wire reports them apart (they are part of `output`). */
+  reasoning?: number;
   /** Speed the server ACTUALLY served (Anthropic fast mode echoes it in usage). Recorded on
    * telemetry so a fast-arm call that quietly ran standard (failover, preview churn) is visible. */
   speed?: "fast" | "standard";
@@ -766,6 +774,8 @@ type Chunk = {
       // OpenRouter → `reasoning`; DeepSeek and others → `reasoning_content`.
       reasoning?: string | null;
       reasoning_content?: string | null;
+      // OpenRouter's structured reasoning: one entry per block, streamed in pieces by `index`.
+      reasoning_details?: Array<Record<string, unknown>>;
       tool_calls?: Array<{
         index?: number;
         id?: string;
@@ -780,6 +790,7 @@ type Chunk = {
     total_tokens?: number;
     cost?: number;
     prompt_tokens_details?: { cached_tokens?: number };
+    completion_tokens_details?: { reasoning_tokens?: number };
   };
   error?: { message?: string; code?: number | string };
 };
@@ -972,20 +983,30 @@ export function rollingMarks(
   return marks;
 }
 
+/** Are a model's reasoning details kept and sent back on this endpoint? Gemini through
+ * OpenRouter only: the one pairing where the vendor requires it and the gateway documents the
+ * field. Claude and GPT through OpenRouter are left as they were; their own wires carry
+ * reasoning their own way. */
+export function carriesReasoningDetails(baseUrl: string, model: string): boolean {
+  return baseUrl.includes("openrouter.ai") && /gemini/i.test(model);
+}
+
 function withPromptCache(
   messages: ChatMsg[],
   model: string,
   cacheTtl?: "1h",
   ephemeralCount = 0,
+  carry = false,
 ): unknown[] {
   const framed = messages.map((m) => {
     if (m.role === "tool") return { ...m, content: untrustedToolResult(m.content) };
     // M1: Responses-origin carry fields must never reach a Chat Completions endpoint — an
     // unknown top-level message field can 400 a strict backend mid-failover, turning a
-    // recoverable provider transition into a terminal error (codex BLOCKER 4).
-    if (m.role === "assistant" && (m.reasoningItems || m.phase)) {
-      const { reasoningItems: _r, phase: _p, ...rest } = m;
-      return rest;
+    // recoverable provider transition into a terminal error (codex BLOCKER 4). The same
+    // holds for OpenRouter's reasoning details on any host that is not OpenRouter.
+    if (m.role === "assistant" && (m.reasoningItems || m.phase || m.reasoningDetails)) {
+      const { reasoningItems: _r, phase: _p, reasoningDetails: details, ...rest } = m;
+      return carry && details?.length ? { ...rest, reasoning_details: details } : rest;
     }
     return m;
   });
@@ -1062,9 +1083,10 @@ async function streamOnce(
   const sig = withTimeout(req.signal, timeoutMs, idle);
   let emitted = false; // streamed text to the consumer → a retry would double-render
   const openrouter = cfg.baseUrl.includes("openrouter.ai");
+  const carry = carriesReasoningDetails(cfg.baseUrl, model);
   const body: Record<string, unknown> = {
     model,
-    messages: withPromptCache(req.messages, model, cfg.cacheTtl, req.ephemeralCount),
+    messages: withPromptCache(req.messages, model, cfg.cacheTtl, req.ephemeralCount, carry),
     stream: true,
     stream_options: { include_usage: true },
   };
@@ -1156,6 +1178,9 @@ async function streamOnce(
   const byIndex = new Map<number, WireToolCall>();
   const byId = new Map<string, WireToolCall>();
   const calls: WireToolCall[] = [];
+  // Reasoning details by `index`: a block's string fields arrive in pieces and are joined; the
+  // rest (type, format, id) is taken as sent. Sent back as assembled, never interpreted.
+  const details: Array<Record<string, unknown>> = [];
 
   try {
     for await (const data of sseLines(
@@ -1183,6 +1208,8 @@ async function streamOnce(
         usage.total = chunk.usage.total_tokens ?? usage.input + usage.output;
         usage.cacheRead = chunk.usage.prompt_tokens_details?.cached_tokens ?? 0;
         usage.costUsd = chunk.usage.cost ?? 0;
+        const think = chunk.usage.completion_tokens_details?.reasoning_tokens;
+        if (typeof think === "number") usage.reasoning = think;
       }
       const choice = chunk.choices?.[0];
       if (!choice) continue;
@@ -1200,6 +1227,24 @@ async function streamOnce(
       // Reasoning is observational only — never sets `emitted` (see ChatRequest.onReasoningDelta).
       const reasoning = delta.reasoning_content ?? delta.reasoning;
       if (reasoning) req.onReasoningDelta?.(reasoning);
+      if (carry)
+        for (const d of delta.reasoning_details ?? []) {
+          const at = typeof d.index === "number" ? d.index : details.length;
+          const have = details[at];
+          if (!have) {
+            details[at] = { ...d };
+            continue;
+          }
+          for (const [k, v] of Object.entries(d))
+            have[k] =
+              typeof v === "string" &&
+              typeof have[k] === "string" &&
+              k !== "type" &&
+              k !== "format" &&
+              k !== "id"
+                ? have[k] + v
+                : v;
+        }
       for (const tc of delta.tool_calls ?? []) {
         let call = tc.index !== undefined ? byIndex.get(tc.index) : undefined;
         if (!call && tc.id) call = byId.get(tc.id);
@@ -1234,6 +1279,8 @@ async function streamOnce(
 
   const message: AssistantMsg = { role: "assistant", content: content || null };
   if (calls.length) message.tool_calls = calls;
+  const kept = details.filter(Boolean);
+  if (kept.length) message.reasoningDetails = kept;
   return {
     ok: true,
     model,
