@@ -126,6 +126,9 @@ export type ProviderConfig = {
    * failover-worthy here, so guessing would make an arbitrary MODEL_BASE_URL unusable rather
    * than merely uncached (codex P1). */
   promptCacheKey?: boolean;
+  /** Keep and return `reasoning_details` (Gemini thought signatures) on the OpenAI-compatible
+   * wire for a proxy known to pass them to OpenRouter. Unset: OpenRouter's own host only. */
+  reasoningDetails?: boolean;
   /** Static extra headers merged into every request to this provider, at LOWEST
    * precedence (content-type / authorization / the credential's own headers always
    * win). Product-neutral seam: the engine carries arbitrary headers; the bundle
@@ -987,13 +990,26 @@ export function rollingMarks(
  * OpenRouter only: the one pairing where the vendor requires it and the gateway documents the
  * field. Claude and GPT through OpenRouter are left as they were; their own wires carry
  * reasoning their own way. */
-export function carriesReasoningDetails(baseUrl: string, model: string): boolean {
-  return baseUrl.includes("openrouter.ai") && /gemini/i.test(model);
+export function carriesReasoningDetails(
+  cfg: { baseUrl: string; reasoningDetails?: boolean },
+  model: string,
+): boolean {
+  // Google's own model ids, with or without a gateway's vendor prefix: `gemini-4-neon`,
+  // `google/gemini-4-neon`. Not any name that merely contains the word.
+  if (!/^(?:google\/)?gemini-/i.test(model)) return false;
+  // The host is matched on the parsed hostname, as for `prompt_cache_key`, so a path or a
+  // look-alike domain cannot opt itself in; a proxy in front of OpenRouter says so itself.
+  return cfg.reasoningDetails ?? hostMatches(cfg.baseUrl, ["openrouter.ai"]);
 }
 /** Signatures a Gemini request was refused with, by content hash. Google validates a signature
  * it is sent (one altered character is a 400, measured live), so a signature it will not take
  * must cost one retry, not the run: the request is repeated without them, and when that
- * succeeds they are remembered here and left out from then on. Process-local and bounded. */
+ * succeeds they are remembered here and left out from then on. The gateway's 400 does not say
+ * which one it refused, and finding out would cost more requests than it saves, so every
+ * signature that request carried is set aside: the conversation loses its earlier thinking
+ * state once and carries the signatures of later steps as usual. A signature is unique to
+ * the response that made it, so nothing outside that conversation is touched. Process-local
+ * and bounded. */
 const refusedDetails = new Set<string>();
 const detailsKey = (details: unknown[]): string => String(Bun.hash(JSON.stringify(details)));
 
@@ -1093,7 +1109,7 @@ async function streamOnce(
   const sig = withTimeout(req.signal, timeoutMs, idle);
   let emitted = false; // streamed text to the consumer → a retry would double-render
   const openrouter = cfg.baseUrl.includes("openrouter.ai");
-  const carry = carriesReasoningDetails(cfg.baseUrl, model);
+  const carry = carriesReasoningDetails(cfg, model);
   const sent: string[] = []; // the signatures this request carries
   const body: Record<string, unknown> = {
     model,
@@ -1197,6 +1213,9 @@ async function streamOnce(
         );
         return again;
       }
+      // Anything but the same refusal is the newer, truer outcome (a 429, a 503, an abort, a
+      // timeout): returning the first 400 instead would hide it from retry and failover.
+      if (again.status !== 400) return again;
     }
     const retryAfter =
       res.status === 429 ? parseRetryAfter(res.headers.get("retry-after")) : undefined;

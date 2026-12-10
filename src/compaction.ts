@@ -503,7 +503,24 @@ export async function maybeCompact(
   // and a blob can't feed the identifier harvest or fake a spill path in the artifact scan.
   // Only the shrink BASELINES (activeBytes/oldBytes below) count the raw bytes: the blobs are
   // real prompt weight on the wire, and a commit genuinely sheds them.
-  const rows = rowsRaw.map((r) => ({ ...r, msg: stripReasoningItems(r.msg) }));
+  // A Gemini thought signature (`reasoningDetails`) is set aside for the same reason, with one
+  // difference: it goes back on the rows that are kept. Google checks the signatures of the
+  // current turn's calls, and a kept one survives a rewritten prefix (measured live).
+  const signatures = new Map<number, unknown[]>();
+  const rows = rowsRaw.map((r) => {
+    let msg = stripReasoningItems(r.msg);
+    if (msg.includes('"reasoningDetails"')) {
+      try {
+        const m = JSON.parse(msg) as ChatMsg;
+        if (m.role === "assistant" && m.reasoningDetails) {
+          signatures.set(r.id, m.reasoningDetails);
+          m.reasoningDetails = undefined;
+          msg = JSON.stringify(m);
+        }
+      } catch {} // not ours to parse: sized as it is
+    }
+    return { ...r, msg };
+  });
   // Group rows into PROTOCOL UNITS: an assistant with tool_calls plus the tool results answering
   // it are one atomic wire group. Selecting whole units replaces BOTH the old MIN_TAIL row floor
   // and the unbounded orphan-snap that repaired it — a group can never be split, so there is
@@ -576,6 +593,15 @@ export async function maybeCompact(
     tailTokens -= tokEst(r.msg) - tokEst(both);
     r.msg = both;
     demotedAny = true;
+  }
+  // Selection is done; the kept rows get their signatures back before anything is measured for
+  // the shrink gate or written.
+  for (const r of kept) {
+    const details = signatures.get(r.id);
+    if (!details) continue;
+    try {
+      r.msg = JSON.stringify({ ...(JSON.parse(r.msg) as ChatMsg), reasoningDetails: details });
+    } catch {}
   }
 
   // DEMOTION-ONLY: if dropping spilled bodies from the tail already wins, take it and skip the

@@ -73,11 +73,14 @@ const SUMMARY_RESERVE_TOKENS = 4_000; // headroom for the ask-pin + summary comp
 export function estimateTokens(messages: ChatMsg[], tools: ToolSpec[], images: number): number {
   // A carried Gemini thought signature is opaque base64 of 300 to 1,800 characters that bills as
   // the few dozen thinking tokens it stands for (measured: about 30 a step). Counted as text it
-  // weighed ten times that, enough to call a small context irreducible, so it is left out.
-  const signed = messages.some((m) => m.role === "assistant" && m.reasoningDetails);
-  const text = signed
-    ? JSON.stringify({ messages, tools }, (k, v) => (k === "reasoningDetails" ? undefined : v))
-    : JSON.stringify({ messages, tools });
+  // weighed ten times that, enough to call a small context irreducible, so it is left out: of
+  // the assistant messages that carry it and of nothing else.
+  const text = JSON.stringify({
+    messages: messages.map((m) =>
+      m.role === "assistant" && m.reasoningDetails ? { ...m, reasoningDetails: undefined } : m,
+    ),
+    tools,
+  });
   const bytes = new TextEncoder().encode(text).length;
   return (
     Math.ceil((bytes / 3) * 1.2) +

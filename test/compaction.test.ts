@@ -966,6 +966,55 @@ describe("reasoning carry across compaction (M1, 0.2.16)", () => {
   });
 });
 
+describe("Gemini thought signatures through a compaction", () => {
+  const signed = (i: number, sig: boolean): ChatMsg[] => [
+    { role: "user", content: `question ${i} ${"q".repeat(300)}` },
+    {
+      role: "assistant",
+      content: `answer ${i} ${"a".repeat(300)}`,
+      ...(sig
+        ? { reasoningDetails: [{ type: "reasoning.encrypted", data: `S${i}-${"Z".repeat(1200)}` }] }
+        : {}),
+    },
+  ];
+  async function compacted(sig: boolean) {
+    const db = openDb(":memory:");
+    const events = new Events(db);
+    seedSession(db, Array.from({ length: 12 }, (_, i) => signed(i, sig)).flat());
+    await maybeCompact(
+      db,
+      events,
+      okSummary,
+      "s",
+      { sessionId: "s" },
+      { recentBudgetTokens: 400, anchorRunId: "r" },
+    );
+    return active(db);
+  }
+
+  test("signatures do not cost retained history: the same visible tail with and without", async () => {
+    const [withSig, without] = [await compacted(true), await compacted(false)];
+    expect(withSig.length).toBe(without.length);
+    const visible = (rows: ChatMsg[]) =>
+      rows.map((m) => (typeof m.content === "string" ? m.content : ""));
+    expect(visible(withSig).slice(1)).toEqual(visible(without).slice(1)); // row 0 is the summary
+  });
+
+  test("the rows that are kept keep their signatures; the summary never sees one", async () => {
+    const rows = await compacted(true);
+    const kept = rows.filter((m) => m.role === "assistant");
+    expect(kept.length).toBeGreaterThan(0);
+    for (const m of kept) {
+      const d = (m as { reasoningDetails?: Array<{ data: string }> }).reasoningDetails;
+      expect(d?.[0]?.data).toMatch(/^S\d+-Z{1200}$/);
+    }
+    const summary = rows.find(
+      (m) => typeof m.content === "string" && m.content.includes("earlier turns compacted"),
+    );
+    expect(JSON.stringify(summary)).not.toContain("ZZZZZZZZ");
+  });
+});
+
 describe("opaque carry cannot distort retention (codex #3, 0.2.16)", () => {
   test("a session with huge reasoning blobs keeps the same visible tail as one without", async () => {
     // Retained rows are stripped at commit, so blob bytes must not consume retained-tail

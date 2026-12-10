@@ -3,6 +3,7 @@ import {
   anthropicSupportsFast,
   anthropicUsesAdaptive,
   type ChatMsg,
+  carriesReasoningDetails,
   chat,
   chatVia,
   FAST_MODE_BETA,
@@ -134,7 +135,12 @@ describe("provider streaming", () => {
         second = body;
         return sse(delta({ content: "done" }, "stop"));
       });
-      const c = cfg({ baseUrl: orUrl, models: ["google/gemini-4-neon"], maxRetries: 0 });
+      const c = cfg({
+        baseUrl: orUrl,
+        reasoningDetails: true,
+        models: ["google/gemini-4-neon"],
+        maxRetries: 0,
+      });
       const first = await chat(c, { messages: [{ role: "user", content: "hi" }] });
       if (!first.ok) throw new Error(first.error);
       const details = [
@@ -182,7 +188,12 @@ describe("provider streaming", () => {
           });
         return sse(delta({ content: `ok ${n}` }, "stop"));
       });
-      const c = cfg({ baseUrl: orUrl, models: ["google/gemini-4-neon"], maxRetries: 0 });
+      const c = cfg({
+        baseUrl: orUrl,
+        reasoningDetails: true,
+        models: ["google/gemini-4-neon"],
+        maxRetries: 0,
+      });
       const history: ChatMsg[] = [
         { role: "user", content: "hi" },
         ...step("call_1", "BAD1"),
@@ -199,7 +210,94 @@ describe("provider streaming", () => {
       expect(bodies).toHaveLength(3);
       const sent = JSON.stringify(bodies[2]?.messages);
       expect(sent).not.toContain("BAD1");
+      // The 400 did not say which signature it refused, so the other one that request carried
+      // is set aside with it. The price is that step's thinking state, once.
+      expect(sent).not.toContain("GOOD2");
       expect(sent).toContain("NEW3");
+    });
+
+    test("when the retry fails another way, that failure is the result", async () => {
+      // The first request is refused; the retry without signatures meets a 503. Returning the
+      // first 400 would hide a retriable outage as a terminal error.
+      let n = 0;
+      reset(() => {
+        n++;
+        return new Response(
+          JSON.stringify({
+            error: { message: n === 1 ? "Provider returned error" : "overloaded" },
+          }),
+          {
+            status: n === 1 ? 400 : 503,
+          },
+        );
+      });
+      const c = cfg({
+        baseUrl: orUrl,
+        reasoningDetails: true,
+        models: ["google/gemini-4-neon"],
+        maxRetries: 0,
+      });
+      const r = await chat(c, {
+        messages: [{ role: "user", content: "hi" }, ...step("call_5", "SIG5")],
+      });
+      expect(r.ok).toBe(false);
+      if (r.ok) return;
+      expect(r.status).toBe(503);
+      // And nothing was learned about the signature: the next request carries it again.
+      let seen = "";
+      reset((_, body) => {
+        seen = JSON.stringify(body.messages);
+        return sse(delta({ content: "ok" }, "stop"));
+      });
+      await chat(c, { messages: [{ role: "user", content: "hi" }, ...step("call_5", "SIG5")] });
+      expect(seen).toContain("SIG5");
+    });
+
+    test("only Google's Gemini ids on OpenRouter's own host qualify", () => {
+      const or = { baseUrl: "https://openrouter.ai/api/v1" };
+      expect(carriesReasoningDetails(or, "google/gemini-4-neon")).toBe(true);
+      expect(carriesReasoningDetails(or, "gemini-4-neon")).toBe(true);
+      // A name that merely contains the word is not a Gemini model.
+      expect(carriesReasoningDetails(or, "acme/not-gemini-pro")).toBe(false);
+      expect(carriesReasoningDetails(or, "anthropic/claude-sonnet-5")).toBe(false);
+      // The hostname decides, not a path or a look-alike domain.
+      for (const baseUrl of [
+        "http://localhost:8080/openrouter.ai/v1",
+        "https://openrouter.ai.attacker.test/v1",
+        "https://example.com/v1?via=openrouter.ai",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+      ])
+        expect(carriesReasoningDetails({ baseUrl }, "google/gemini-4-neon")).toBe(false);
+      // A proxy in front of OpenRouter opts in itself, and can opt OpenRouter out.
+      expect(
+        carriesReasoningDetails(
+          { baseUrl: "https://proxy.example/v1", reasoningDetails: true },
+          "google/gemini-4-neon",
+        ),
+      ).toBe(true);
+      expect(
+        carriesReasoningDetails({ ...or, reasoningDetails: false }, "google/gemini-4-neon"),
+      ).toBe(false);
+    });
+
+    test("a look-alike host gets no signature, kept or sent", async () => {
+      // The path says openrouter.ai; the host is localhost. Nothing is kept from the stream...
+      reset(() => stepOne());
+      const lookalike = cfg({ baseUrl: orUrl, models: ["google/gemini-4-neon"], maxRetries: 0 });
+      const r = await chat(lookalike, { messages: [{ role: "user", content: "hi" }] });
+      if (!r.ok) throw new Error(r.error);
+      expect(r.message.reasoningDetails).toBeUndefined();
+      // ...and a stored one is not sent.
+      let seen = "";
+      reset((_, body) => {
+        seen = JSON.stringify(body.messages);
+        return sse(delta({ content: "ok" }, "stop"));
+      });
+      await chat(lookalike, {
+        messages: [{ role: "user", content: "hi" }, ...step("call_7", "SIG7")],
+      });
+      expect(seen).not.toContain("SIG7");
+      expect(seen).not.toContain("reasoning");
     });
 
     test("a 400 that is not about signatures is still an error, and nothing is forgotten", async () => {
@@ -210,7 +308,12 @@ describe("provider streaming", () => {
           status: 400,
         });
       });
-      const c = cfg({ baseUrl: orUrl, models: ["google/gemini-4-neon"], maxRetries: 0 });
+      const c = cfg({
+        baseUrl: orUrl,
+        reasoningDetails: true,
+        models: ["google/gemini-4-neon"],
+        maxRetries: 0,
+      });
       const messages: ChatMsg[] = [{ role: "user", content: "hi" }, ...step("call_9", "KEEP9")];
       const r = await chat(c, { messages });
       expect(r.ok).toBe(false);
@@ -231,17 +334,30 @@ describe("provider streaming", () => {
         seen = body;
         return sse(delta({ content: "ok" }, "stop"));
       });
-      await chat(cfg({ baseUrl: orUrl, models: ["google/gemini-4-neon"], maxRetries: 0 }), {
-        messages: [{ role: "user", content: "hi" }],
-        reasoningEffort: "none",
-      });
+      await chat(
+        cfg({
+          baseUrl: orUrl,
+          reasoningDetails: true,
+          models: ["google/gemini-4-neon"],
+          maxRetries: 0,
+        }),
+        {
+          messages: [{ role: "user", content: "hi" }],
+          reasoningEffort: "none",
+        },
+      );
       expect(seen.reasoning).toEqual({ effort: "low" });
     });
 
     test("another model on OpenRouter is left as it was", async () => {
       reset(() => stepOne());
       const r = await chat(
-        cfg({ baseUrl: orUrl, models: ["anthropic/claude-sonnet-5"], maxRetries: 0 }),
+        cfg({
+          baseUrl: orUrl,
+          reasoningDetails: true,
+          models: ["anthropic/claude-sonnet-5"],
+          maxRetries: 0,
+        }),
         {
           messages: [{ role: "user", content: "hi" }],
         },

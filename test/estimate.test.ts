@@ -30,3 +30,23 @@ test("everything else still counts: a longer tool result is a larger estimate", 
   const long: ChatMsg[] = [{ role: "tool", tool_call_id: "c", content: "x".repeat(3000) }];
   expect(estimateTokens(long, [], 0)).toBeGreaterThan(estimateTokens(short, [], 0) + 1000);
 });
+
+test("only the carry field is left out: a tool schema that uses the same name still counts", () => {
+  const signed = step(1, "A".repeat(600));
+  const tool = (description: string) => [
+    {
+      type: "function" as const,
+      function: {
+        name: "explain",
+        description: "x",
+        parameters: {
+          type: "object",
+          properties: { reasoningDetails: { type: "string", description } },
+        },
+      },
+    },
+  ];
+  expect(estimateTokens(signed, tool("y".repeat(9000)), 0)).toBeGreaterThan(
+    estimateTokens(signed, tool("y"), 0) + 3000,
+  );
+});

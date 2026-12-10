@@ -842,6 +842,7 @@ function parseFallbackProviders(
       // a truthy string would silently enable it on an endpoint nobody verified, which is the
       // failure this flag exists to prevent (codex P2 — it was advertised but unreachable here).
       ...(typeof p.promptCacheKey === "boolean" ? { promptCacheKey: p.promptCacheKey } : {}),
+      ...(typeof p.reasoningDetails === "boolean" ? { reasoningDetails: p.reasoningDetails } : {}),
     };
     if (typeof p.brokerMintUrl === "string") {
       // Same allowlist guard as the primary (codex H3): a subscription token may only go to a
