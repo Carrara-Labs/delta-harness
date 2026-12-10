@@ -96,11 +96,41 @@ const kindLabel: Record<Kind, string> = {
 // exactly. Update this alongside the root CHANGELOG.md when a release ships.
 const releases: Release[] = [
   {
+    version: "0.2.21",
+    date: "December 10, 2026",
+    iso: "2026-12-10",
+    tagline: "Gemini 4 Neon as a main model.",
+    latest: true,
+    note: "Gemini 4 Neon can run as an agent's main model through OpenRouter, with its thinking carried from step to step. Requests to every other model and host are unchanged. No schema migration; reversible by swapping the image back.",
+    groups: [
+      {
+        kind: "added",
+        items: [
+          "**Gemini through OpenRouter keeps its thought signatures.** Each tool-calling step's signature is kept as received and sent back unchanged. Without it the model does not think between tool calls. A signature Google refuses costs one retry, not the run.",
+          "**A Gemini conversation stays on one Google backend.** The session id goes to OpenRouter as `session_id`, because a signature made on Vertex is refused by AI Studio.",
+          "**A built-in price and window for `gemini-4-neon`**, and thinking tokens on `model.call` as `gen_ai.usage.reasoning_tokens`.",
+          "**A tested setup guide**, with measured effort levels, caching behaviour and known issues: `docs/gemini-4-neon.md`.",
+        ],
+      },
+      {
+        kind: "changed",
+        items: [
+          "**`tail_bytes_before` on `compaction` counts carried reasoning as stored**, as `tail_bytes_after` does. Lanes that carry none report as before.",
+        ],
+      },
+      {
+        kind: "fixed",
+        items: [
+          "**A compaction that only drops spilled tool bodies no longer counts carried reasoning in untouched turns as savings**, which could skip a needed summary.",
+        ],
+      },
+    ],
+  },
+  {
     version: "0.2.20",
     date: "December 6, 2026",
     iso: "2026-12-06",
     tagline: "A clean end at the limit, and agents that keep learning.",
-    latest: true,
     note: "Four things found while 0.2.19 was tested on a real fleet. A run that reaches its step limit hands back in its own words. A nearly full self-file is rewritten shorter by the agent instead of ending its learning. A sub-agent starts on a lane with a raised policy budget. Reflection no longer keeps a transient fault as a lesson. No schema migration; reversible by swapping the image back.",
     groups: [
       {

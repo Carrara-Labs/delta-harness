@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.2.21] - 2026-12-10
+
+Gemini 4 Neon as an agent's main model, through OpenRouter. Requests to every other model and
+host are unchanged. No schema migration; reversible by swapping the image back.
+
 ### Added
 - **Gemini through OpenRouter keeps its thought signatures.** Google requires the signature of
   a tool-calling step back with the next request. OpenRouter carries it as `reasoning_details`,
@@ -27,6 +32,16 @@ All notable changes to this project are documented here. The format is based on
   1,048,576 tokens. A direct endpoint no longer meters $0.
 - **Thinking tokens on `model.call`**: `gen_ai.usage.reasoning_tokens`, where the Chat
   Completions wire reports them. They are part of the output tokens, not added to them.
+
+### Changed
+- **`tail_bytes_before` on `compaction` counts carried reasoning as stored**, as
+  `tail_bytes_after` does. It left out blobs set aside for sizing, so the two were not
+  comparable on a lane that carries reasoning. Lanes that carry none report as before.
+
+### Fixed
+- **A compaction that only drops spilled tool bodies no longer counts carried reasoning in the
+  untouched turns as savings.** On a lane that carries reasoning (OpenAI Responses, and now
+  Gemini) a negligible reduction could pass as a material one and skip the summary.
 
 ## [0.2.20] - 2026-12-06
 

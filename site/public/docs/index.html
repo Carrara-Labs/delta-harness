@@ -1940,6 +1940,26 @@ an unknown field is a legitimate <code>400</code> on a strict endpoint. A config
 render is named at boot and in the <code>/v1/status</code> controls block rather than silently ignored.</p>
 <p>For an OpenAI-compatible Chat Completions endpoint, omit <code>MODEL_API</code>. Delta appends <code>/chat/completions</code> to <code>MODEL_BASE_URL</code>.</p>
 <p>Model IDs pass through unchanged. <code>DELTA_MODEL_FALLBACKS</code> shares the primary base URL, wire, headers, and credential, so every ID in that list must be valid on that endpoint.</p>
+<h4 id="guide-gemini-through-openrouter">Gemini through OpenRouter<a class="heading-link" href="#guide-gemini-through-openrouter" aria-label="Link to this section">#</a></h4>
+<p>Google's Gemini 4 Neon runs as an agent's main model through OpenRouter (since 0.2.21):</p>
+<div class="code-block"><div class="code-toolbar"><span>dotenv</span><button class="code-copy" type="button" data-copy-code>Copy</button></div><pre><code class="language-dotenv">OPENROUTER_API_KEY=your-key
+DELTA_MODEL_PRIMARY=google/gemini-4-neon
+DELTA_REASONING_EFFORT=medium
+</code></pre></div>
+<p>Set the effort: unset, Neon thinks at <code>high</code>, about three times the thinking of <code>low</code>. It cannot
+stop thinking, so <code>none</code> is sent as <code>low</code>.</p>
+<p>For Google's Gemini models on OpenRouter's own host, Delta does four things:</p>
+<ul>
+<li>It keeps each step's thought signature and sends it back unchanged, as Google requires;
+without it the model does not think between tool calls.</li>
+<li>If Google refuses a signature, the request is retried once without it.</li>
+<li>It sends the session id as <code>session_id</code>, so a conversation stays on one Google backend: a
+signature made on Vertex is refused by AI Studio.</li>
+<li>It meters cost from a built-in price when OpenRouter reports none.</li>
+</ul>
+<p>Caching is Google's own and needs no setting: later calls of a conversation mostly hit, a new
+conversation's first call mostly does not. The tested setup, measurements and known issues are
+in <a href="https://github.com/Carrara-Labs/delta-harness/blob/main/docs/gemini-4-neon.md" rel="noreferrer" target="_blank"><code>docs/gemini-4-neon.md</code></a>.</p>
 <h4 id="guide-provider-and-model-failover">Provider and model failover<a class="heading-link" href="#guide-provider-and-model-failover" aria-label="Link to this section">#</a></h4>
 <p>There are two levels of failover:</p>
 <ol>
@@ -2819,7 +2839,7 @@ export DELTA_INSPECT_TOKEN=replace-with-a-different-long-random-token
 <p>Check liveness and build identity:</p>
 <div class="code-block"><div class="code-toolbar"><span>sh</span><button class="code-copy" type="button" data-copy-code>Copy</button></div><pre><code class="language-sh">curl -sS http://127.0.0.1:8080/healthz
 </code></pre></div>
-<div class="code-block"><div class="code-toolbar"><span>json</span><button class="code-copy" type="button" data-copy-code>Copy</button></div><pre><code class="language-json">{&quot;ok&quot;:true,&quot;version&quot;:&quot;0.2.20&quot;,&quot;build&quot;:&quot;optional-commit&quot;}
+<div class="code-block"><div class="code-toolbar"><span>json</span><button class="code-copy" type="button" data-copy-code>Copy</button></div><pre><code class="language-json">{&quot;ok&quot;:true,&quot;version&quot;:&quot;0.2.21&quot;,&quot;build&quot;:&quot;optional-commit&quot;}
 </code></pre></div>
 <p><code>build</code> appears only when <code>DELTA_BUILD</code> is set. This endpoint does not test the model, MCP servers, telemetry, or other dependencies. It is liveness and version metadata, not readiness.</p>
 <h4 id="guide-run-a-production-acceptance-smoke">Run a production acceptance smoke<a class="heading-link" href="#guide-run-a-production-acceptance-smoke" aria-label="Link to this section">#</a></h4>
@@ -3012,6 +3032,7 @@ primary_region = &quot;iad&quot;
 <li>monitor resumed runs and promotion failures</li>
 </ol>
 <p>There is no automatic pre-migration snapshot. A rollback after a schema-changing release may require restoring the pre-upgrade database together with a compatible workspace snapshot.</p>
+<p><strong>Upgrading to 0.2.21.</strong> No migration and no configuration change; reversible by swapping the image back. Gemini models on OpenRouter now think between tool calls, so expect more output tokens on a lane that already runs one, and set <code>DELTA_REASONING_EFFORT</code>: unset, Gemini 4 thinks at <code>high</code>. Nothing changes for other models. To move a lane from Claude on Anthropic's API to Neon, follow <a href="https://github.com/Carrara-Labs/delta-harness/blob/main/docs/gemini-4-neon.md" rel="noreferrer" target="_blank"><code>docs/gemini-4-neon.md</code></a>: OpenRouter has to be the primary provider, not an entry in <code>DELTA_PROVIDERS</code>.</p>
 <p><strong>Upgrading to 0.2.20.</strong> No migration and no configuration change; reversible by swapping the image back. A run that ends on its step limit makes one more model call, for text only, and that text is <code>output_text</code> with no <code>[delta] turn failed:</code> prefix; the result gains <code>incomplete_details</code> (<code>reason</code>, <code>steps</code>, <code>max_steps</code>) while the status (<code>failed</code>), the <code>budget exhausted: ...</code> error string and the <code>budget</code> error event are unchanged. Such a run's stored step count is the limit plus one. With <code>DELTA_ALLOW_SELF_WRITE=1</code>, a DELTA.md at 90% of its cap is rewritten shorter after a finished run (only the section under its <code>Learned</code> heading; the old file is kept as a revision), which appears as a <code>model.call</code> with purpose <code>self_compact</code> outside any run. <code>spawn_subagent</code> now works on a lane that raises <code>DELTA_POLICY_MAX_TOKENS</code>. After the upgrade, look once at what each agent's memory holds: a lane that met a transient fault on an older version may carry a note that a tool &quot;times out, retry first&quot;.</p>
 <p><strong>Upgrading to 0.2.19.</strong> No migration and no configuration change; reversible by swapping the image back. Every outbound request except the model provider's (MCP, token refreshes, the exporter, web search and fetch, the control plane) now opens a fresh socket, so a lane woken from a suspend no longer hangs on a connection that died while it slept. Expect one TLS handshake per MCP call.</p>
 <p><strong>Upgrading to 0.2.18.</strong> No migration and no configuration change; reversible to 0.2.17 by swapping the image back. Two things change on upgrade day for a GPT-5.6 or GPT-6 lane on <code>api.openai.com</code> only: tool outputs are rendered as <code>input_text</code> block arrays so the rolling cache marks have a carrier (a thread that started on 0.2.17 pays one cache miss on its next call, then reads), and <code>model.call</code> gains <code>gen_ai.usage.cache_write_tokens</code>. Sol lanes on any backend see the refreshed price ($4 / $20 / $0.40 per 1M). Astra lanes are metered at the long-context tier above 272k input tokens. Every other lane sends request bytes identical to 0.2.17. Operator page: <code>docs/upgrade-0.2.18.md</code>.</p>
