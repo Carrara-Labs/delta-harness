@@ -91,6 +91,22 @@ const okResult = (over: Partial<Record<string, unknown>> = {}) =>
   }) as never;
 
 describe("S3 utility-tier calls are visible", () => {
+  test("thinking tokens the wire reported ride the utility event too; none reported, no key", () => {
+    const n = newEvents();
+    emitUtilityCall(
+      n.events,
+      { turn: 3 },
+      "summary",
+      okResult({
+        usage: { input: 10, output: 30, cacheRead: 0, reasoning: 21, total: 40, costUsd: 0.001 },
+      }),
+    );
+    expect(n.seen[0]?.["gen_ai.usage.reasoning_tokens"]).toBe(21);
+    const m = newEvents();
+    emitUtilityCall(m.events, { turn: 3 }, "summary", okResult());
+    expect(m.seen[0]).not.toHaveProperty(["gen_ai.usage.reasoning_tokens"]);
+  });
+
   test("emits model.call with tier=utility and the purpose", () => {
     const { events, seen } = newEvents();
     emitUtilityCall(events, { turn: 3 }, "summary", okResult(), 4);

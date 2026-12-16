@@ -223,11 +223,16 @@ describe("GPT-6 Astra (0.2.18)", () => {
     expect(boot({ ...base, MODEL_API_KEY_ENV: "OPENAI_API_KEY" }).cfg.provider.apiKey).toBe(
       "openai-key",
     );
-    // Unset, or naming a variable that is absent: MODEL_API_KEY as before.
+    // Unset: MODEL_API_KEY as before.
     expect(boot(base).cfg.provider.apiKey).toBe("anthropic-key");
-    expect(boot({ ...base, MODEL_API_KEY_ENV: "NOT_THERE" }).cfg.provider.apiKey).toBe(
-      "anthropic-key",
-    );
+    // Set but unresolved, empty, or not a provider key: no key at all, never the other provider's.
+    const secrets = { DELTA_VAULT_KEY: "v", EXA_API_KEY: "e", DELTA_BROKER_AUTH: "b" };
+    for (const name of ["NOT_THERE_API_KEY", "DELTA_VAULT_KEY", "EXA_API_KEY", "DELTA_BROKER_AUTH"])
+      expect(boot({ ...base, ...secrets, MODEL_API_KEY_ENV: name }).cfg.provider.apiKey).toBe("");
+    expect(
+      boot({ ...base, MODEL_API_KEY_ENV: "OPENAI_API_KEY", OPENAI_API_KEY: "" }).cfg.provider
+        .apiKey,
+    ).toBe("");
   });
 
   test("an effort GPT-6 rejects is named at boot for ANY cascade member; the wire sends it as low", () => {

@@ -117,6 +117,7 @@ export function emitUtilityCall(
       output: number;
       cacheRead: number;
       cacheWrite?: number;
+      reasoning?: number;
       costUsd: number;
     };
     latencyMs?: number;
@@ -152,6 +153,9 @@ export function emitUtilityCall(
     "gen_ai.usage.output_tokens": r.usage.output,
     "gen_ai.usage.cached_tokens": r.usage.cacheRead,
     ...(r.usage.cacheWrite ? { "gen_ai.usage.cache_write_tokens": r.usage.cacheWrite } : {}),
+    ...(r.usage.reasoning !== undefined
+      ? { "gen_ai.usage.reasoning_tokens": r.usage.reasoning }
+      : {}),
     "gen_ai.usage.cost_usd": r.usage.costUsd,
     cache_hit_pct: r.usage.input ? Math.round((r.usage.cacheRead / r.usage.input) * 100) : 0,
     tier: "utility",

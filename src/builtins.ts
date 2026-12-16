@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { FIXED_OPERATOR_FILES, SELF_FILE } from "./bundle";
+import { primaryApiKey } from "./config";
 import {
   confine,
   extractDocText,
@@ -250,10 +251,12 @@ export function childEnv(
   // Delegate exactly one provider credential. MODEL_API_KEY is the configured
   // primary; OPENROUTER_API_KEY is used only when that primary key is absent.
   if (kind === "subagent") {
-    // MODEL_API_KEY_ENV: the child gets the key the parent actually uses, as its own primary.
-    const named = source.MODEL_API_KEY_ENV ? source[source.MODEL_API_KEY_ENV] : undefined;
-    if (named !== undefined) env.MODEL_API_KEY = named;
-    else if (source.MODEL_API_KEY !== undefined) env.MODEL_API_KEY = source.MODEL_API_KEY;
+    // MODEL_API_KEY_ENV: the child gets the key the parent actually uses, as its own primary, and
+    // nothing when that name does not resolve (never another provider's key).
+    if (source.MODEL_API_KEY_ENV) {
+      const key = primaryApiKey(source);
+      if (key) env.MODEL_API_KEY = key;
+    } else if (source.MODEL_API_KEY !== undefined) env.MODEL_API_KEY = source.MODEL_API_KEY;
     else if (source.OPENROUTER_API_KEY !== undefined)
       env.OPENROUTER_API_KEY = source.OPENROUTER_API_KEY;
   }

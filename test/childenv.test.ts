@@ -79,6 +79,21 @@ describe("childEnv", () => {
     expect(env.MODEL_API_KEY_ENV).toBeUndefined();
   });
 
+  test("a selector naming a daemon secret or a missing key hands the child no key at all", () => {
+    for (const name of ["DELTA_VAULT_KEY", "DELTA_BROKER_AUTH", "EXA_API_KEY", "MISSING_API_KEY"]) {
+      const env = childEnv("subagent", {
+        HOME: "/home/delta",
+        MODEL_API_KEY: "anthropic-key",
+        MODEL_API_KEY_ENV: name,
+        DELTA_VAULT_KEY: "vault",
+        DELTA_BROKER_AUTH: "broker",
+        EXA_API_KEY: "exa",
+      });
+      expect(env.MODEL_API_KEY).toBeUndefined();
+      expect(env.OPENROUTER_API_KEY).toBeUndefined();
+    }
+  });
+
   test("subagent falls back to the OpenRouter key", () => {
     const env = childEnv("subagent", { HOME: "/home/delta", OPENROUTER_API_KEY: "key" });
     expect(env.OPENROUTER_API_KEY).toBe("key");

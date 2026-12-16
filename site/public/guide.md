@@ -507,7 +507,7 @@ DELTA_MODEL_PRIMARY=anthropic/claude-sonnet-5
 DELTA_MODEL_FALLBACKS=openai/gpt-5.5,google/gemini-3.5-flash
 ```
 
-Primary credential precedence is the variable named by `MODEL_API_KEY_ENV` (since 0.2.21), then `MODEL_API_KEY`, then `OPENROUTER_API_KEY`. A defined but empty `MODEL_API_KEY` suppresses the fallback key. The fallback key name is not endpoint-aware, so set `MODEL_API_KEY` explicitly whenever `MODEL_BASE_URL` is not OpenRouter. Delta does not validate a usable credential at boot or in `/healthz`; the first model call exposes a bad route or key.
+Primary credential precedence is `MODEL_API_KEY`, then `OPENROUTER_API_KEY`. Since 0.2.21, `MODEL_API_KEY_ENV` can name the variable that holds the key instead (for example `OPENAI_API_KEY`); once set it is the only source, and a name that is missing, empty or not a `*_API_KEY` gives no key. A defined but empty `MODEL_API_KEY` suppresses the fallback key. The fallback key name is not endpoint-aware, so set `MODEL_API_KEY` explicitly whenever `MODEL_BASE_URL` is not OpenRouter. Delta does not validate a usable credential at boot or in `/healthz`; the first model call exposes a bad route or key.
 
 ### Anthropic directly
 

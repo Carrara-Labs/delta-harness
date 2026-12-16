@@ -210,6 +210,20 @@ export function unmappedControls(p: {
   return out;
 }
 
+/** The primary provider's key. MODEL_API_KEY_ENV names the variable that holds it, as `apiKeyEnv`
+ * does on a DELTA_PROVIDERS entry, so a lane can move to another provider's key and back without
+ * overwriting MODEL_API_KEY. Once set it is the only source: a name that is missing, empty or not a
+ * provider key (`*_API_KEY`, never the Exa key) gives "", so a typo fails at the provider instead
+ * of sending another provider's key to it. */
+export function primaryApiKey(env: Record<string, string | undefined>): string {
+  const name = env.MODEL_API_KEY_ENV;
+  if (name)
+    return name !== "EXA_API_KEY" && /^[A-Z][A-Z0-9_]*_API_KEY$/.test(name)
+      ? (env[name] ?? "")
+      : "";
+  return env.MODEL_API_KEY ?? env.OPENROUTER_API_KEY ?? "";
+}
+
 export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
   const safeMode = env.DELTA_SAFE_MODE === "1";
   warnLegacyBundleEnv(env);
@@ -306,14 +320,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const leaseTtl = Number(env.DELTA_LEASE_TTL_MS ?? 30_000);
   const provider: ProviderConfig = {
     baseUrl: env.MODEL_BASE_URL ?? "https://openrouter.ai/api/v1",
-    // MODEL_API_KEY_ENV names another variable that holds the primary key, as `apiKeyEnv` does on a
-    // DELTA_PROVIDERS entry: a lane can switch to another provider's key by setting one plain
-    // variable, without overwriting the secret it goes back to.
-    apiKey:
-      (env.MODEL_API_KEY_ENV ? env[env.MODEL_API_KEY_ENV] : undefined) ??
-      env.MODEL_API_KEY ??
-      env.OPENROUTER_API_KEY ??
-      "",
+    apiKey: primaryApiKey(env),
     models,
     label: "primary",
     // Wire format (§C): "anthropic" = native Messages API; "responses" = the
@@ -573,11 +580,7 @@ export function devConfigView(
     },
     // Presence only — never the value (not even a first4/last4 slice).
     secrets_present: {
-      MODEL_API_KEY: present(
-        env.MODEL_API_KEY_ENV ? env[env.MODEL_API_KEY_ENV] : undefined,
-        env.MODEL_API_KEY,
-        env.OPENROUTER_API_KEY,
-      ),
+      MODEL_API_KEY: present(primaryApiKey(env)),
       EXA_API_KEY: present(env.EXA_API_KEY),
       DELTA_INSPECT_TOKEN: present(env.DELTA_INSPECT_TOKEN),
       DELTA_CONTROL_TOKEN: present(env.DELTA_CONTROL_TOKEN),
