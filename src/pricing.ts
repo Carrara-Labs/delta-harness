@@ -77,6 +77,9 @@ export const BAKED_PRICES: Record<string, ModelPrice> = {
   // without it, and DELTA_COMPACT_AT_TOKENS=600000 is an accepted config). The 120k default
   // applies; a lane that raises it past 272K is metered at the tier from that request on.
   "gpt-6-astra": { in: 10, out: 50, cacheRead: 1, longContext: LONG_CONTEXT_272K },
+  // GPT-6.3 Astra — pricing page 2026-12-16: $8 / $40, cached $0.40 (reads 0.05x), writes 1.25x
+  // for the 30-minute TTL, the same 272K long-context tier.
+  "gpt-6.3-astra": { in: 8, out: 40, cacheRead: 0.4, longContext: LONG_CONTEXT_272K },
   // Anthropic NATIVE model ids use dashes ("claude-haiku-4-5"); alias them so the native
   // wire path never meters $0 (codex #2).
   "claude-haiku-4-5": { in: 1, out: 5, cacheRead: 0.1 },

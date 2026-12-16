@@ -23,6 +23,11 @@ describe("resolvePrice", () => {
     const neon = { in: 3, out: 15, cacheRead: 0.15, window: 1_048_576 };
     expect(resolvePrice("gemini-4-neon", BAKED_PRICES)).toEqual(neon);
     expect(resolvePrice("google/gemini-4-neon", BAKED_PRICES)).toEqual(neon);
+    // GPT-6.3 Astra: its own row, not GPT-6 Astra's; 272K long-context tier included.
+    const astra63 = resolvePrice("gpt-6.3-astra", BAKED_PRICES);
+    expect(astra63).toMatchObject({ in: 8, out: 40, cacheRead: 0.4 });
+    expect(astra63?.longContext?.above).toBe(272_000);
+    expect(resolvePrice("openai/gpt-6.3-astra", BAKED_PRICES)?.in).toBe(8);
   });
   test("opus-5 is priced on every id form (A10 — native + prefixed + versioned)", () => {
     // `window` rides along on this entry (S6) and must survive every id form — a versioned or

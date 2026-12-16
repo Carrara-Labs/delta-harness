@@ -78,6 +78,40 @@ describe("Responses body assembly (D-12)", () => {
 });
 
 describe("Responses usage parsing (M3, 0.2.16)", () => {
+  test("reasoning tokens reach usage.reasoning", async () => {
+    globalThis.fetch = (async () =>
+      new Response(
+        [
+          { type: "response.output_text.delta", delta: "ok" },
+          {
+            type: "response.completed",
+            response: {
+              usage: {
+                input_tokens: 10,
+                output_tokens: 30,
+                output_tokens_details: { reasoning_tokens: 21 },
+              },
+            },
+          },
+        ]
+          .map((e) => `data: ${JSON.stringify(e)}\n\n`)
+          .join(""),
+        { headers: { "content-type": "text/event-stream" } },
+      )) as unknown as typeof fetch;
+    const r = await chat(
+      {
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: "x",
+        models: ["gpt-6.3-astra"],
+        api: "responses",
+        maxRetries: 0,
+      },
+      { messages: [{ role: "user", content: "hi" }] },
+    );
+    if (!r.ok) throw new Error(r.error);
+    expect(r.usage.reasoning).toBe(21);
+  });
+
   test("nested cache_write_tokens reaches usage.cacheWrite (and cost bills it at 1.25×)", async () => {
     globalThis.fetch = (async () =>
       new Response(
@@ -561,6 +595,65 @@ describe("explicit cache breakpoints on the Responses wire (M2, 0.2.16)", () => 
       cacheKey: "session-1",
     });
     expect(marked(codex.body()).length).toBe(0);
+  });
+
+  // From GPT-6.2 on, top-level `instructions` are appended after `input` and never cached
+  // (prompt-caching guide, 2026-12-16). Live on 6.3 Astra: a six-step loop cached nothing with the
+  // spine in `instructions`, 99% of input on every later step with it as a developer message.
+  test("gpt-6.3-astra on api.openai.com: the spine is the first developer message, and it carries the stable mark", async () => {
+    const cap = mockCapture(done);
+    const r = await chat(mk("https://api.openai.com/v1", "gpt-6.3-astra"), {
+      messages: toolOnly(10),
+      cacheKey: "session-1",
+    });
+    expect(r.ok).toBe(true);
+    const body = cap.body();
+    expect(body.instructions).toBeUndefined();
+    const first = (body.input as Marked[])[0];
+    expect(first?.role).toBe("developer");
+    expect(first?.content?.[0]?.text).toBe("spine");
+    expect(first?.content?.[0]?.prompt_cache_breakpoint).toEqual({ mode: "explicit" });
+    // Still one stable and at most two rolling marks.
+    expect(marked(body).length).toBeLessThanOrEqual(3);
+    expect(marked(body).length).toBeGreaterThanOrEqual(2);
+  });
+
+  test("models before 6.2, and the subscription host, keep the spine in `instructions`", async () => {
+    for (const [base, model] of [
+      ["https://api.openai.com/v1", "gpt-6-astra"],
+      ["https://api.openai.com/v1", "gpt-6.1-sol"],
+      ["https://api.openai.com/v1", "gpt-5.6-sol"],
+      ["https://chatgpt.com/backend-api/codex", "gpt-6.3-astra"],
+    ] as const) {
+      const cap = mockCapture(done);
+      await chat(mk(base, model), { messages: toolOnly(2) });
+      expect(cap.body().instructions).toBe("spine");
+      expect((cap.body().input as Marked[]).some((i) => i.role === "developer")).toBe(false);
+    }
+    // Later 6.x releases take the new shape; an id that merely starts with 6.2 does not need to.
+    const cap = mockCapture(done);
+    await chat(mk("https://api.openai.com/v1", "openai/gpt-6.2-astra"), { messages: toolOnly(2) });
+    expect(cap.body().instructions).toBeUndefined();
+  });
+
+  test("GPT-6 takes nothing below low: none and minimal are sent as low", async () => {
+    for (const effort of ["none", "minimal", "medium"]) {
+      const cap = mockCapture(done);
+      await chat(mk("https://api.openai.com/v1", "gpt-6.3-astra"), {
+        messages: toolOnly(1),
+        reasoningEffort: effort,
+      });
+      expect((cap.body().reasoning as { effort?: string }).effort).toBe(
+        effort === "medium" ? "medium" : "low",
+      );
+    }
+    // A model that takes `none` keeps it.
+    const cap = mockCapture(done);
+    await chat(mk("https://api.openai.com/v1", "gpt-5.6-sol"), {
+      messages: toolOnly(1),
+      reasoningEffort: "none",
+    });
+    expect((cap.body().reasoning as { effort?: string }).effort).toBe("none");
   });
 
   test("trailing derived (ephemeral) user messages are never rolling-marked", async () => {

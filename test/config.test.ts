@@ -214,14 +214,15 @@ describe("GPT-6 Astra (0.2.18)", () => {
     expect(boot({ DELTA_MODEL_PRIMARY: "gpt-6-astra", DELTA_VISION: "0" }).cfg.vision).toBe(false);
     expect(boot({ DELTA_MODEL_PRIMARY: "gpt-5.6-sol" }).cfg.vision).toBe(true);
   });
-  test("an effort GPT-6 rejects is named at boot for ANY cascade member, and still passes through", () => {
+  test("an effort GPT-6 rejects is named at boot for ANY cascade member; the wire sends it as low", () => {
     for (const effort of ["none", "minimal"]) {
       const { cfg, errs } = boot({
         DELTA_MODEL_PRIMARY: "gpt-6-astra",
         DELTA_REASONING_EFFORT: effort,
       });
-      expect(cfg.reasoningEffort).toBe(effort); // warn, never rewrite: the model is the authority
-      expect(errs).toContain("rejected by gpt-6-astra");
+      expect(cfg.reasoningEffort).toBe(effort); // the config keeps it; the wire maps it per model
+      expect(errs).toContain("not accepted by gpt-6-astra");
+      expect(errs).toContain("sent as 'low'");
     }
     // A fallback on Astra is a terminal 400 mid-cascade (a 400 never fails over): named too,
     // whether it rides the primary provider's list or a separate DELTA_PROVIDERS entry.
@@ -231,7 +232,7 @@ describe("GPT-6 Astra (0.2.18)", () => {
         DELTA_MODEL_FALLBACKS: "gpt-6-astra",
         DELTA_REASONING_EFFORT: "none",
       }).errs,
-    ).toContain("rejected by gpt-6-astra");
+    ).toContain("not accepted by gpt-6-astra");
     expect(
       boot({
         DELTA_MODEL_PRIMARY: "anthropic/claude-opus-5",
@@ -239,13 +240,13 @@ describe("GPT-6 Astra (0.2.18)", () => {
           '[{"label":"oa","baseUrl":"https://api.openai.com/v1","models":["openai/gpt-6-astra"],"apiKeyEnv":"K"}]',
         DELTA_REASONING_EFFORT: "minimal",
       }).errs,
-    ).toContain("rejected by openai/gpt-6-astra");
+    ).toContain("not accepted by openai/gpt-6-astra");
     // Not for an effort Astra takes, and not for a model that still accepts `none`.
     expect(
       boot({ DELTA_MODEL_PRIMARY: "gpt-6-astra", DELTA_REASONING_EFFORT: "low" }).errs,
-    ).not.toContain("rejected by");
+    ).not.toContain("not accepted by");
     expect(
       boot({ DELTA_MODEL_PRIMARY: "gpt-5.6-sol", DELTA_REASONING_EFFORT: "none" }).errs,
-    ).not.toContain("rejected by");
+    ).not.toContain("not accepted by");
   });
 });

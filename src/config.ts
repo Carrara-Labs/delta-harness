@@ -358,15 +358,14 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       ...((p.cacheTtl ?? cacheTtl) ? { cacheTtl: p.cacheTtl ?? cacheTtl } : {}),
     }),
   );
-  // GPT-6 rejects `none`/`minimal` (400 unsupported_value: low|medium|high|xhigh|max), and a 400
-  // is not failover-worthy, so ANY cascade member on it fails every call it serves (a fallback on
-  // it is a dead end mid-cascade). Warn, never rewrite: the effort passes through and the model
-  // stays the authority (0.2.18).
+  // GPT-6 rejects `none`/`minimal` (400 unsupported_value: low|medium|high|xhigh|max). Since 0.2.21
+  // the Responses wire sends them as `low` to a GPT-6 model, as the other wires already do for
+  // models that cannot stop thinking; the boot line says so, so the substitution is not silent.
   if (reasoningEffort && /^(none|minimal)$/.test(reasoningEffort)) {
     const gpt6 = providers.flatMap((p) => p.models).filter((m) => /(^|\/)gpt-6/i.test(m));
     if (gpt6.length)
       console.error(
-        `delta: DELTA_REASONING_EFFORT='${reasoningEffort}' is rejected by ${gpt6.join(", ")} (GPT-6 takes low, medium, high, xhigh, max): every call that inherits this daemon default will 400 on that model (a run's own reasoning_effort override still applies). Use 'low'.`,
+        `delta: DELTA_REASONING_EFFORT='${reasoningEffort}' is not accepted by ${gpt6.join(", ")} (GPT-6 takes low, medium, high, xhigh, max): it is sent as 'low' to that model. Set 'low' to say so.`,
       );
   }
   // T5: a subscription (broker) provider with NO usable non-subscription fallback has no safety

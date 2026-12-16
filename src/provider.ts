@@ -893,6 +893,16 @@ export function modelHasExplicitCache(model: string): boolean {
   return /^gpt-(5\.6|6)/.test(model.toLowerCase().split("/").pop() ?? "");
 }
 
+/** From GPT-6.2 on, top-level `instructions` are appended AFTER `input` and billed uncached even
+ * on a cache hit (OpenAI prompt-caching guide, read 2026-12-16). Measured on GPT-6.3 Astra
+ * through this wire: 0 tokens cached or written over a six-step tool loop whose 5,000-token
+ * system prompt rode `instructions`, against 98% read on GPT-6 Astra. For these models the
+ * system prompt goes in as the first `developer` message, which caches. Evidence-only gate, as
+ * for the cache marks: 6.2 and later in the 6 family, extended when a newer family is checked. */
+export function systemAsDeveloper(model: string): boolean {
+  return /^gpt-6\.(?:[2-9]|[1-9]\d)/.test(model.toLowerCase().split("/").pop() ?? "");
+}
+
 /** Highest index a ROLLING cache breakpoint may land on: everything after it is a derived
  * per-turn block. Shared by BOTH wire serializers — they build different shapes but must agree
  * on eligibility, and the first version of this fix shipped it to only one of them (codex P1),
@@ -1157,9 +1167,13 @@ async function streamOnce(
   // effort→budget per routed model); a direct OpenAI-compatible endpoint takes the flat
   // `reasoning_effort`. Either is ignored by a non-reasoning model on most gateways.
   if (req.reasoningEffort) {
-    // Gemini 4 always thinks: `none` is a 400 ("Reasoning is mandatory for this endpoint"),
-    // so it becomes the lowest level, as on the Anthropic wire's adaptive mode.
-    const effort = carry && req.reasoningEffort === "none" ? "low" : req.reasoningEffort;
+    // Gemini 4 always thinks: `none` is a 400 ("Reasoning is mandatory for this endpoint"), and
+    // GPT-6 takes nothing below `low`; both go as the lowest level, as on the Anthropic wire.
+    const effort =
+      (carry && req.reasoningEffort === "none") ||
+      (/(^|\/)gpt-6/i.test(model) && /^(none|minimal)$/.test(req.reasoningEffort))
+        ? "low"
+        : req.reasoningEffort;
     if (openrouter) body.reasoning = { effort };
     else body.reasoning_effort = effort;
   }
@@ -1811,7 +1825,7 @@ type AnthropicEvent = {
 
 type ResponsesInputItem =
   | {
-      role: "user" | "assistant";
+      role: "user" | "assistant" | "developer";
       content: Array<{
         type: string;
         text?: string;
@@ -1864,7 +1878,9 @@ export function markResponsesCache(input: ResponsesInputItem[], ephemeralCount: 
     const it = input[i];
     if (!it) return false;
     if ("type" in it && it.type === "function_call_output") return Array.isArray(it.output);
-    if (!("role" in it) || it.role !== "user") return false;
+    // A developer message is a carrier too: it holds the system prompt for GPT-6.2+ and is the
+    // stable prefix, so the stable mark lands on it.
+    if (!("role" in it) || (it.role !== "user" && it.role !== "developer")) return false;
     // Array.isArray, not trust: replayed carry items land in `input` verbatim before marking
     // runs, and corrupted persisted data claiming role:"user" without a content array must be
     // a skipped candidate, never a synchronous throw past the error-as-value seam.
@@ -1905,12 +1921,16 @@ export function markResponsesCache(input: ResponsesInputItem[], ephemeralCount: 
 function toResponses(
   messages: ChatMsg[],
   replayReasoning = false,
+  developer = false,
 ): { instructions: string; input: ResponsesInputItem[] } {
-  const instructions = messages
+  const system = messages
     .filter((m) => m.role === "system")
     .map((m) => (typeof m.content === "string" ? m.content : ""))
     .join("\n\n");
   const input: ResponsesInputItem[] = [];
+  if (developer && system)
+    input.push({ role: "developer", content: [{ type: "input_text", text: system }] });
+  const instructions = developer ? "" : system;
   for (const m of messages) {
     if (m.role === "system") continue;
     if (m.role === "tool") {
@@ -1976,7 +1996,11 @@ async function streamResponses(
   // M1: one predicate gates the whole reasoning carry — the `include` request field, item
   // replay, and phase replay travel together (sending one without the others is incoherent).
   const replay = acceptsReasoningReplay(cfg.baseUrl);
-  const { instructions, input } = toResponses(req.messages, replay);
+  const { instructions, input } = toResponses(
+    req.messages,
+    replay,
+    acceptsCacheBreakpoints(cfg.baseUrl) && systemAsDeveloper(model),
+  );
   // M2: explicit cache anchors, additive under the default implicit mode — the failure mode
   // is "no better than today", never "worse". Host- and model-gated (both 400 otherwise).
   if (acceptsCacheBreakpoints(cfg.baseUrl) && modelHasExplicitCache(model))
@@ -2001,9 +2025,17 @@ async function streamResponses(
   // M4: the tuning knobs ride the same object where the backend is proven to accept them.
   const tuning = acceptsResponsesTuning(cfg.baseUrl);
   const summary = tuning && cfg.reasoningSummary ? { summary: cfg.reasoningSummary } : {};
-  if (req.reasoningEffort || summary.summary)
+  // GPT-6 takes low, medium, high, xhigh, max; `none` and `minimal` are a 400 (measured on
+  // 6.3 Astra, 2026-12-16), so they go as the lowest level, as on the other wires.
+  const effort =
+    req.reasoningEffort &&
+    /^(none|minimal)$/.test(req.reasoningEffort) &&
+    /(^|\/)gpt-6/i.test(model)
+      ? "low"
+      : req.reasoningEffort;
+  if (effort || summary.summary)
     body.reasoning = {
-      ...(req.reasoningEffort ? { effort: req.reasoningEffort } : {}),
+      ...(effort ? { effort } : {}),
       ...summary,
     };
   if (tuning && cfg.textVerbosity) body.text = { verbosity: cfg.textVerbosity };
@@ -2150,6 +2182,8 @@ async function streamResponses(
             // NOT top-level; openai-python ResponseUsage agrees). computeCost already applies
             // the multiplier, so reading the field is the whole fix (M3).
             usage.cacheWrite = u.input_tokens_details?.cache_write_tokens ?? 0;
+            const think = u.output_tokens_details?.reasoning_tokens;
+            if (typeof think === "number") usage.reasoning = think;
             usage.total = u.total_tokens ?? usage.input + usage.output;
           }
           break;
@@ -2207,6 +2241,7 @@ type ResponsesEvent = {
       output_tokens?: number;
       total_tokens?: number;
       input_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number };
+      output_tokens_details?: { reasoning_tokens?: number };
     };
   };
 };

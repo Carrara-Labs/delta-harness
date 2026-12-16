@@ -97,11 +97,11 @@ const kindLabel: Record<Kind, string> = {
 const releases: Release[] = [
   {
     version: "0.2.21",
-    date: "December 10, 2026",
-    iso: "2026-12-10",
-    tagline: "Gemini 4 Neon as a main model.",
+    date: "December 16, 2026",
+    iso: "2026-12-16",
+    tagline: "Gemini 4 Neon and GPT-6.3 Astra as main models.",
     latest: true,
-    note: "Gemini 4 Neon can run as an agent's main model through OpenRouter, with its thinking carried from step to step. Requests to every other model and host are unchanged. No schema migration; reversible by swapping the image back.",
+    note: "Gemini 4 Neon can run as an agent's main model through OpenRouter, with its thinking carried from step to step, and GPT-6.3 Astra runs on OpenAI's own API with its prompt cached. No schema migration; reversible by swapping the image back.",
     groups: [
       {
         kind: "added",
@@ -110,11 +110,14 @@ const releases: Release[] = [
           "**A Gemini conversation stays on one Google backend.** The session id goes to OpenRouter as `session_id`, because a signature made on Vertex is refused by AI Studio.",
           "**A built-in price and window for `gemini-4-neon`**, and thinking tokens on `model.call` as `gen_ai.usage.reasoning_tokens`.",
           "**A tested setup guide**, with measured effort levels, caching behaviour and known issues: `docs/gemini-4-neon.md`.",
+          "**GPT-6.3 Astra on api.openai.com**, with a built-in price and thinking tokens on `model.call`.",
         ],
       },
       {
         kind: "changed",
         items: [
+          "**From GPT-6.2 on, the system prompt goes in as the first `developer` message** on api.openai.com, because OpenAI no longer caches top-level `instructions`. On GPT-6.3 Astra a tool loop went from nothing cached to 99%.",
+          "**Effort `none` and `minimal` are sent as `low` to a GPT-6 model**, which accepts nothing lower.",
           "**`tail_bytes_before` on `compaction` counts carried reasoning as stored**, as `tail_bytes_after` does. Lanes that carry none report as before.",
         ],
       },

@@ -6,10 +6,10 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
-## [0.2.21] - 2026-12-10
+## [0.2.21] - 2026-12-16
 
-Gemini 4 Neon as an agent's main model, through OpenRouter. Requests to every other model and
-host are unchanged. No schema migration; reversible by swapping the image back.
+Gemini 4 Neon as an agent's main model through OpenRouter, and GPT-6.3 Astra on OpenAI's own API.
+No schema migration; reversible by swapping the image back.
 
 ### Added
 - **Gemini through OpenRouter keeps its thought signatures.** Google requires the signature of
@@ -33,7 +33,17 @@ host are unchanged. No schema migration; reversible by swapping the image back.
 - **Thinking tokens on `model.call`**: `gen_ai.usage.reasoning_tokens`, where the Chat
   Completions wire reports them. They are part of the output tokens, not added to them.
 
+- **GPT-6.3 Astra on api.openai.com.** A built-in price ($8 in, $40 out, $0.40 cached per
+  million, the 272K long-context tier), and thinking tokens on `model.call` on the Responses wire.
+
 ### Changed
+- **From GPT-6.2 on, the system prompt goes in as the first `developer` message on
+  api.openai.com.** OpenAI now appends top-level `instructions` after the input and never caches
+  them. Measured on GPT-6.3 Astra: with the prompt in `instructions`, a six-step tool loop cached
+  nothing; as a developer message it read 99% of its input from cache on every later step, and
+  the stable cache mark rides it. Earlier models and the subscription host are unchanged.
+- **Effort `none` and `minimal` are sent as `low` to a GPT-6 model**, which accepts nothing
+  lower (a 400 before). The boot line now says so.
 - **`tail_bytes_before` on `compaction` counts carried reasoning as stored**, as
   `tail_bytes_after` does. It left out blobs set aside for sizing, so the two were not
   comparable on a lane that carries reasoning. Lanes that carry none report as before.
