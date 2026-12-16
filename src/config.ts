@@ -306,7 +306,14 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const leaseTtl = Number(env.DELTA_LEASE_TTL_MS ?? 30_000);
   const provider: ProviderConfig = {
     baseUrl: env.MODEL_BASE_URL ?? "https://openrouter.ai/api/v1",
-    apiKey: env.MODEL_API_KEY ?? env.OPENROUTER_API_KEY ?? "",
+    // MODEL_API_KEY_ENV names another variable that holds the primary key, as `apiKeyEnv` does on a
+    // DELTA_PROVIDERS entry: a lane can switch to another provider's key by setting one plain
+    // variable, without overwriting the secret it goes back to.
+    apiKey:
+      (env.MODEL_API_KEY_ENV ? env[env.MODEL_API_KEY_ENV] : undefined) ??
+      env.MODEL_API_KEY ??
+      env.OPENROUTER_API_KEY ??
+      "",
     models,
     label: "primary",
     // Wire format (§C): "anthropic" = native Messages API; "responses" = the
@@ -566,7 +573,11 @@ export function devConfigView(
     },
     // Presence only — never the value (not even a first4/last4 slice).
     secrets_present: {
-      MODEL_API_KEY: present(env.MODEL_API_KEY, env.OPENROUTER_API_KEY),
+      MODEL_API_KEY: present(
+        env.MODEL_API_KEY_ENV ? env[env.MODEL_API_KEY_ENV] : undefined,
+        env.MODEL_API_KEY,
+        env.OPENROUTER_API_KEY,
+      ),
       EXA_API_KEY: present(env.EXA_API_KEY),
       DELTA_INSPECT_TOKEN: present(env.DELTA_INSPECT_TOKEN),
       DELTA_CONTROL_TOKEN: present(env.DELTA_CONTROL_TOKEN),

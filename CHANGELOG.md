@@ -35,6 +35,10 @@ No schema migration; reversible by swapping the image back.
 
 - **GPT-6.3 Astra on api.openai.com.** A built-in price ($8 in, $40 out, $0.40 cached per
   million, the 272K long-context tier), and thinking tokens on `model.call` on the Responses wire.
+- **`MODEL_API_KEY_ENV`** names the variable that holds the primary provider's key, as `apiKeyEnv`
+  does on a `DELTA_PROVIDERS` entry. A lane can move to another provider's key by setting one
+  plain variable and go back by unsetting it, without overwriting `MODEL_API_KEY`. A sub-agent gets
+  the key its parent actually uses.
 
 ### Changed
 - **From GPT-6.2 on, the system prompt goes in as the first `developer` message on

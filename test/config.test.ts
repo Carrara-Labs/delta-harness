@@ -214,6 +214,22 @@ describe("GPT-6 Astra (0.2.18)", () => {
     expect(boot({ DELTA_MODEL_PRIMARY: "gpt-6-astra", DELTA_VISION: "0" }).cfg.vision).toBe(false);
     expect(boot({ DELTA_MODEL_PRIMARY: "gpt-5.6-sol" }).cfg.vision).toBe(true);
   });
+  test("MODEL_API_KEY_ENV points the primary credential at another variable, without touching MODEL_API_KEY", () => {
+    const base = {
+      DELTA_MODEL_PRIMARY: "gpt-6.3-astra",
+      MODEL_API_KEY: "anthropic-key",
+      OPENAI_API_KEY: "openai-key",
+    };
+    expect(boot({ ...base, MODEL_API_KEY_ENV: "OPENAI_API_KEY" }).cfg.provider.apiKey).toBe(
+      "openai-key",
+    );
+    // Unset, or naming a variable that is absent: MODEL_API_KEY as before.
+    expect(boot(base).cfg.provider.apiKey).toBe("anthropic-key");
+    expect(boot({ ...base, MODEL_API_KEY_ENV: "NOT_THERE" }).cfg.provider.apiKey).toBe(
+      "anthropic-key",
+    );
+  });
+
   test("an effort GPT-6 rejects is named at boot for ANY cascade member; the wire sends it as low", () => {
     for (const effort of ["none", "minimal"]) {
       const { cfg, errs } = boot({

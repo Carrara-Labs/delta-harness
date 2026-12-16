@@ -67,6 +67,18 @@ describe("childEnv", () => {
     }
   });
 
+  test("a parent on MODEL_API_KEY_ENV hands its child the key it actually uses", () => {
+    const env = childEnv("subagent", {
+      HOME: "/home/delta",
+      MODEL_API_KEY: "anthropic-key",
+      MODEL_API_KEY_ENV: "OPENAI_API_KEY",
+      OPENAI_API_KEY: "openai-key",
+    });
+    expect(env.MODEL_API_KEY).toBe("openai-key");
+    expect(env.OPENAI_API_KEY).toBeUndefined();
+    expect(env.MODEL_API_KEY_ENV).toBeUndefined();
+  });
+
   test("subagent falls back to the OpenRouter key", () => {
     const env = childEnv("subagent", { HOME: "/home/delta", OPENROUTER_API_KEY: "key" });
     expect(env.OPENROUTER_API_KEY).toBe("key");
