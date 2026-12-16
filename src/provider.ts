@@ -2010,8 +2010,19 @@ async function streamResponses(
   // relies on server-side response storage, so there is nothing to store.
   const body: Record<string, unknown> = { model, input, stream: true, store: false };
   if (instructions) body.instructions = instructions;
-  // Cache-affinity routing: same key → same cache shard → prefix hits across turns.
-  if (req.cacheKey) body.prompt_cache_key = req.cacheKey.slice(0, 64);
+  // Cache-affinity routing: same key → same cache shard → prefix hits. On api.openai.com the key is
+  // the system prompt's hash, not the session: a per-session key sent every new run to a cold
+  // machine (GPT-6.3, 2026-12-16: four runs on one 8,178-token spine, each first call cached 0 and
+  // paid a fresh 1.25x write; one shared key, runs 2-4 read 8,153). Every run of an agent shares
+  // its spine, so they share the key; a changed spine gets a new one. Other hosts keep the session.
+  const spine = acceptsCacheBreakpoints(cfg.baseUrl)
+    ? req.messages.find((m) => m.role === "system" && typeof m.content === "string")?.content
+    : undefined;
+  const cacheKey =
+    typeof spine === "string"
+      ? `spine-${Bun.hash(`${model}\n${spine}`).toString(36)}`
+      : req.cacheKey;
+  if (cacheKey) body.prompt_cache_key = cacheKey.slice(0, 64);
   // D-12: suppressed for the subscription host (see acceptsMaxOutputTokens). The parent's
   // run-level budget still bounds an uncapped child — softly (checked between calls), with the
   // 200KB research artifact cap bounding persistence. Callers keep computing maxTokens: the

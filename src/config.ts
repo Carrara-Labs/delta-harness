@@ -217,7 +217,8 @@ export function unmappedControls(p: {
  * of sending another provider's key to it. */
 export function primaryApiKey(env: Record<string, string | undefined>): string {
   const name = env.MODEL_API_KEY_ENV;
-  if (name)
+  // Present at all (even empty) means selected: only an absent selector keeps the old fallback.
+  if (name !== undefined)
     return name !== "EXA_API_KEY" && /^[A-Z][A-Z0-9_]*_API_KEY$/.test(name)
       ? (env[name] ?? "")
       : "";

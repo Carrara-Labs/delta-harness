@@ -48,6 +48,11 @@ No schema migration; reversible by swapping the image back.
   them. Measured on GPT-6.3 Astra: with the prompt in `instructions`, a six-step tool loop cached
   nothing; as a developer message it read 99% of its input from cache on every later step, and
   the stable cache mark rides it. Earlier models and the subscription host are unchanged.
+- **On api.openai.com the prompt cache key follows the system prompt, not the session.** With a key
+  per session, every new run's first call went to a cold cache and paid a fresh cache write
+  (GPT-6.3 and GPT-5.6 Sol, four runs on one 8,178-token prompt: nothing read on any first call).
+  Keyed on the prompt, runs 2 to 4 read 8,153 tokens, and that call cost 19x less on 6.3. Every run
+  of an agent shares the key; a changed prompt gets a new one. Other hosts are unchanged.
 - **Effort `none` and `minimal` are sent as `low` to a GPT-6 model**, which accepts nothing
   lower (a 400 before). The boot line now says so.
 - **`tail_bytes_before` on `compaction` counts carried reasoning as stored**, as

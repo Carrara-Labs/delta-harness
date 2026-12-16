@@ -253,9 +253,11 @@ export function childEnv(
   if (kind === "subagent") {
     // MODEL_API_KEY_ENV: the child gets the key the parent actually uses, as its own primary, and
     // nothing when that name does not resolve (never another provider's key).
-    if (source.MODEL_API_KEY_ENV) {
-      const key = primaryApiKey(source);
-      if (key) env.MODEL_API_KEY = key;
+    // The child is pinned to that key (or to none): its selector points at its own MODEL_API_KEY,
+    // both set explicitly, so a .env the child's runtime loads cannot put another key in.
+    if (source.MODEL_API_KEY_ENV !== undefined) {
+      env.MODEL_API_KEY = primaryApiKey(source);
+      env.MODEL_API_KEY_ENV = "MODEL_API_KEY";
     } else if (source.MODEL_API_KEY !== undefined) env.MODEL_API_KEY = source.MODEL_API_KEY;
     else if (source.OPENROUTER_API_KEY !== undefined)
       env.OPENROUTER_API_KEY = source.OPENROUTER_API_KEY;

@@ -227,7 +227,13 @@ describe("GPT-6 Astra (0.2.18)", () => {
     expect(boot(base).cfg.provider.apiKey).toBe("anthropic-key");
     // Set but unresolved, empty, or not a provider key: no key at all, never the other provider's.
     const secrets = { DELTA_VAULT_KEY: "v", EXA_API_KEY: "e", DELTA_BROKER_AUTH: "b" };
-    for (const name of ["NOT_THERE_API_KEY", "DELTA_VAULT_KEY", "EXA_API_KEY", "DELTA_BROKER_AUTH"])
+    for (const name of [
+      "",
+      "NOT_THERE_API_KEY",
+      "DELTA_VAULT_KEY",
+      "EXA_API_KEY",
+      "DELTA_BROKER_AUTH",
+    ])
       expect(boot({ ...base, ...secrets, MODEL_API_KEY_ENV: name }).cfg.provider.apiKey).toBe("");
     expect(
       boot({ ...base, MODEL_API_KEY_ENV: "OPENAI_API_KEY", OPENAI_API_KEY: "" }).cfg.provider

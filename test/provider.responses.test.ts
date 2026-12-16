@@ -588,7 +588,7 @@ describe("explicit cache breakpoints on the Responses wire (M2, 0.2.16)", () => 
     expect(hits.length).toBeGreaterThanOrEqual(2);
     expect(hits.length).toBeLessThanOrEqual(3);
     expect(hits.some((h) => h.content?.[0]?.text === "the original ask")).toBe(true);
-    expect(cap.body().prompt_cache_key).toBe("session-1");
+    expect(String(cap.body().prompt_cache_key).startsWith("spine-")).toBe(true); // 0.2.21: per spine
     const codex = mockCapture(done);
     await chat(mk("https://chatgpt.com/backend-api/codex", "gpt-6-astra"), {
       messages: transcript(30),
@@ -616,6 +616,23 @@ describe("explicit cache breakpoints on the Responses wire (M2, 0.2.16)", () => 
     // Still one stable and at most two rolling marks.
     expect(marked(body).length).toBeLessThanOrEqual(3);
     expect(marked(body).length).toBeGreaterThanOrEqual(2);
+  });
+
+  test("api.openai.com: the cache key follows the spine, not the session, so a new run finds it warm", async () => {
+    const key = async (base: string, session: string, spine = "spine", model = "gpt-6.3-astra") => {
+      const cap = mockCapture(done);
+      const msgs = toolOnly(1).map((m) => (m.role === "system" ? { ...m, content: spine } : m));
+      await chat(mk(base, model), { messages: msgs, cacheKey: session });
+      return cap.body().prompt_cache_key;
+    };
+    const oa = "https://api.openai.com/v1";
+    const a = await key(oa, "session-1");
+    expect(a).toBe(await key(oa, "session-2"));
+    expect(String(a).startsWith("spine-")).toBe(true);
+    expect(await key(oa, "session-1", "another spine")).not.toBe(a);
+    expect(await key(oa, "session-1", "spine", "gpt-5.6-sol")).not.toBe(a);
+    // The subscription host keeps the session key.
+    expect(await key("https://chatgpt.com/backend-api/codex", "session-1")).toBe("session-1");
   });
 
   test("models before 6.2, and the subscription host, keep the spine in `instructions`", async () => {

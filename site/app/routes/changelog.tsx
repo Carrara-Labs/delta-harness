@@ -117,6 +117,7 @@ const releases: Release[] = [
         kind: "changed",
         items: [
           "**From GPT-6.2 on, the system prompt goes in as the first `developer` message** on api.openai.com, because OpenAI no longer caches top-level `instructions`. On GPT-6.3 Astra a tool loop went from nothing cached to 99%.",
+          "**On api.openai.com the prompt cache key follows the system prompt, not the session**, so a new run starts with a warm cache instead of paying a fresh cache write on its first call.",
           "**Effort `none` and `minimal` are sent as `low` to a GPT-6 model**, which accepts nothing lower.",
           "**`tail_bytes_before` on `compaction` counts carried reasoning as stored**, as `tail_bytes_after` does. Lanes that carry none report as before.",
         ],
