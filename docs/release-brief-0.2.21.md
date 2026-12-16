@@ -1,11 +1,13 @@
 # Release brief - Harness 0.2.21
 
-Status: **PREPARED 2026-12-10, not tagged.** The gate passed on the source image (build 912e7b1).
+Status: **RELEASE CANDIDATE c97ad51, 2026-12-16, not tagged.** Nic chose to publish before the
+OpenAI Foundation workspace moves to GPT-6.3. Neon gate passed on 912e7b1 (10 December); the
+GPT-6.3 gate is the bench, below.
 
 ## What is in it
 
-Gemini 4 Neon as an agent's main model through OpenRouter. No schema migration. Requests to
-every other model and host are unchanged.
+Gemini 4 Neon as an agent's main model through OpenRouter, and GPT-6.3 Astra on OpenAI's own API.
+No schema migration. Anthropic and OpenRouter requests for other models are unchanged.
 
 1. **Thought signatures are kept and sent back**, for Gemini models on OpenRouter only. A refused
    one costs one retry inside the call's own deadline.
@@ -15,6 +17,16 @@ every other model and host are unchanged.
    as `low`.
 4. **Compaction and the size estimate leave signatures out of their sizing** and measure untouched
    turns as stored.
+
+5. **GPT-6.2+ on api.openai.com: the system prompt is the first `developer` message.** OpenAI
+   appends top-level `instructions` after the input and never caches them; a tool loop on 6.3 went
+   from 0 cached to 99%.
+6. **On api.openai.com the prompt cache key is a hash of model and system prompt**, not the
+   session, so a new run's first call is warm (0 of 8,178 read before, 8,153 after; any model on
+   that host).
+7. **A price for `gpt-6.3-astra`**, thinking tokens on the Responses wire and on utility calls,
+   effort `none` and `minimal` sent as `low` to GPT-6.
+8. **`MODEL_API_KEY_ENV`** names the variable that holds the primary key, failing closed.
 
 Setup and measurements: [gemini-4-neon.md](gemini-4-neon.md).
 
@@ -44,12 +56,22 @@ was not read before the lane was put back.
 
 The commits after 912e7b1 change documentation and the version number only.
 
+GPT-6.3, 16 December, bench lanes on source images: a smoke on gpt63-5329e5f (one Chat ask, 7
+calls, 0 errors, 95%+ cached from step 2), then Aperture's round 1 (20 runs, low, medium, high and
+Opus control: 0 tool errors, no asks back). **Pending before the tag:** on gpt63-c97ad51, two Chat
+asks in a row on one lane, the second's first call mostly cached.
+
 ## For the operator
 
 - Set `DELTA_REASONING_EFFORT` on a Gemini lane. Unset, Gemini 4 thinks at `high`.
 - To move a lane from Claude on Anthropic's API, OpenRouter has to be the primary provider.
 - The first call of each run pays full price for its prompt until Google's cache control arrives
   (announced for 12 January 2027).
+- GPT-6.3 Astra: `MODEL_API=responses`, `MODEL_BASE_URL=https://api.openai.com/v1`,
+  `DELTA_MODEL_PRIMARY=gpt-6.3-astra`, an effort of `low`, `medium` or `high`, and
+  `DELTA_UTILITY_MODEL=gpt-5.6-luna` (a Claude utility id is skipped on a Responses-only lane, so
+  summaries would run on Astra). `MODEL_API_KEY_ENV=OPENAI_API_KEY` lets a lane keep its Anthropic
+  key and switch back by unsetting it.
 
 ## Rollback
 
