@@ -1388,6 +1388,10 @@ async function streamOnce(
 async function* sseLines(
   stream: ReadableStream<Uint8Array>,
   idle?: { ctrl: AbortController; ms: number },
+  /** Re-arm the idle watchdog on `data:` events only, never on bytes alone. For a wire whose
+   * server sends `: keep-alive` comments while a call is stuck (api.openai.com Responses), any
+   * byte re-arming the watchdog left a stuck call alive until the absolute cap. */
+  dataOnly = false,
 ): AsyncGenerator<string> {
   const decoder = new TextDecoder();
   let buf = "";
@@ -1400,12 +1404,14 @@ async function* sseLines(
   try {
     arm();
     for await (const bytes of stream) {
-      arm();
+      if (!dataOnly) arm();
       buf += decoder.decode(bytes, { stream: true });
       const lines = buf.split("\n");
       buf = lines.pop() ?? "";
       for (const line of lines) {
-        if (line.startsWith("data:")) yield line.slice(5).trim();
+        if (!line.startsWith("data:")) continue;
+        if (dataOnly) arm();
+        yield line.slice(5).trim();
       }
     }
   } finally {
@@ -2125,9 +2131,15 @@ async function streamResponses(
   let phase: string | undefined; // M1: the assistant message item's phase, if any
 
   try {
+    // Only real events count as progress here. GPT-6.3 on api.openai.com sends a `: keep-alive`
+    // about every 5 s and, while it thinks, a reasoning item event at least every 15 s, measured
+    // at high, xhigh and max effort (2026-12-17). Twice in ~100 Chat steps on the OpenAI
+    // Foundation lanes, a call got keep-alives only and ran to the 600 s cap ("timed out after
+    // 600000ms before first token"); its retry answered in 9 s. Now it ends at the idle limit.
     for await (const data of sseLines(
       res.body,
       idle && idleMs > 0 ? { ctrl: idle, ms: idleMs } : undefined,
+      true,
     )) {
       if (!data || data === "[DONE]") continue;
       let ev: ResponsesEvent;

@@ -22,6 +22,29 @@ const server = Bun.serve({
   async fetch(req) {
     const p = new URL(req.url).pathname;
     if (p.includes("/hang")) return new Promise<Response>(() => {}); // never resolves
+    // /keepalive: the stream opens with real events, then sends only `: keep-alive` comments,
+    // as api.openai.com did on a stuck GPT-6.3 call (0.2.21 lanes, 2026-12-16).
+    if (p.includes("/keepalive")) {
+      let tick: ReturnType<typeof setInterval> | undefined;
+      const enc = new TextEncoder();
+      const stream = new ReadableStream({
+        start(c) {
+          for (const type of ["response.created", "response.in_progress"])
+            c.enqueue(enc.encode(`event: ${type}\ndata: ${JSON.stringify({ type })}\n\n`));
+          tick = setInterval(() => {
+            try {
+              c.enqueue(enc.encode(": keep-alive\n\n"));
+            } catch {
+              clearInterval(tick);
+            }
+          }, 40);
+        },
+        cancel() {
+          clearInterval(tick);
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    }
     if (p.includes("/stall")) {
       const stream = new ReadableStream({
         start(c) {
@@ -62,6 +85,28 @@ describe("model-call timeout", () => {
     expect(res.aborted).toBeFalsy(); // a timeout must NOT be classified as a cancel
     // retriable: no status (network-class) so failover/retry machinery would kick in
     expect(res.status).toBeUndefined();
+  });
+
+  test("Responses wire: keep-alive comments alone do not keep a stuck call alive", async () => {
+    const t = Date.now();
+    const res = await chat(
+      cfg("/keepalive", { api: "responses", timeoutMs: 10_000, streamIdleMs: 300 }),
+      { messages: [{ role: "user", content: "hi" }] },
+    );
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(Date.now() - t).toBeLessThan(3_000); // the idle limit, not the 10 s absolute cap
+    expect(res.error).toMatch(/timed out/i); // retriable: nothing was streamed yet
+    expect(res.aborted).toBeFalsy();
+  });
+
+  test("Chat Completions wire: unchanged, a comment still counts as life (OpenRouter's processing pings)", async () => {
+    const t = Date.now();
+    const res = await chat(cfg("/keepalive", { timeoutMs: 1_200, streamIdleMs: 300 }), {
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(res.ok).toBe(false);
+    expect(Date.now() - t).toBeGreaterThanOrEqual(1_100); // ran to the absolute cap
   });
 
   test("the idle watchdog kills a mid-stream stall as a TERMINAL (non-retriable) error", async () => {

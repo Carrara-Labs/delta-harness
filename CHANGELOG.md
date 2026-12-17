@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [Unreleased]
+
+### Fixed
+- **A stuck call on api.openai.com's Responses wire ends at the idle limit, not the 10-minute
+  cap.** The idle watchdog re-armed on any byte, and OpenAI sends a `: keep-alive` comment about
+  every 5 s, so a call that received nothing else ran until `timeoutMs` (twice in about 100 Chat
+  steps on GPT-6.3 lanes; each retry answered in 9 s). On that wire only real events count now.
+  While GPT-6.3 thinks it sends a reasoning event at least every 15 s (measured at high, xhigh and
+  max), and a 73 s think at max finished under a 30 s idle limit. Other wires are unchanged:
+  OpenRouter's processing comments still count as life.
+
 ## [0.2.21] - 2026-12-16
 
 Gemini 4 Neon as an agent's main model through OpenRouter, and GPT-6.3 Astra on OpenAI's own API.
